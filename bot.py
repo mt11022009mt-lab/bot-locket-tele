@@ -23,9 +23,14 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
-        self.send_header("Content-type", "text/plain")
+        self.send_header("Content-type", "text/plain; charset=utf-8")
         self.end_headers()
         self.wfile.write(b"OK - Locket Bot is running 24/7")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
 
     def log_message(self, format, *args):
         pass  # Suppress console log spam
@@ -141,6 +146,8 @@ async def safe_edit_or_send(msg, text, context, chat_id, **kwargs):
             return await msg.edit_text(text, **kwargs)
         except Exception as e:
             err_msg = str(e).lower()
+            if "message is not modified" in err_msg:
+                return msg
             if "can't parse entities" in err_msg:
                 clean_kwargs = {k: v for k, v in kwargs.items() if k != "parse_mode"}
                 try:
@@ -284,6 +291,16 @@ async def me_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             update.effective_chat.id,
             parse_mode=ParseMode.MARKDOWN,
         )
+    except AuthenticationError:
+        await safe_edit_or_send(
+            status_msg,
+            "⚠️ **Phiên đăng nhập Locket đã hết hạn.**\n"
+            "Vui lòng nhấn nút **[🔑 Đăng nhập Locket]** bên dưới để đăng nhập lại nhé!",
+            context,
+            update.effective_chat.id,
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=get_main_keyboard(user_id),
+        )
     except Exception as e:
         await safe_edit_or_send(
             status_msg,
@@ -336,6 +353,16 @@ async def friends_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context,
             update.effective_chat.id,
             parse_mode=ParseMode.MARKDOWN,
+        )
+    except AuthenticationError:
+        await safe_edit_or_send(
+            status_msg,
+            "⚠️ **Phiên đăng nhập Locket đã hết hạn.**\n"
+            "Vui lòng nhấn nút **[🔑 Đăng nhập Locket]** bên dưới để đăng nhập lại nhé!",
+            context,
+            update.effective_chat.id,
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=get_main_keyboard(user_id),
         )
     except Exception as e:
         await safe_edit_or_send(
@@ -399,6 +426,10 @@ async def login_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
 
 async def login_receive_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Bước 2: Đã nhận email, yêu cầu nhập mật khẩu."""
+    if not update.message or not update.message.text:
+        await update.message.reply_text("⚠️ Vui lòng gửi địa chỉ Email dạng chữ văn bản:")
+        return WAIT_EMAIL
+
     email = update.message.text.strip()
     if not email or "@" not in email:
         await update.message.reply_text(
@@ -425,6 +456,11 @@ async def login_receive_password(update: Update, context: ContextTypes.DEFAULT_T
     """Bước 3: Đã nhận mật khẩu, xóa tin nhắn ngay lập tức và tiến hành login."""
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
+
+    if not update.message or not update.message.text:
+        await update.message.reply_text("⚠️ Vui lòng gửi Mật khẩu dạng chữ văn bản:")
+        return WAIT_PASSWORD
+
     password = update.message.text.strip()
     email = context.user_data.get("login_email", "")
     client = get_client(user_id)
@@ -590,6 +626,16 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chat_id,
             parse_mode=ParseMode.MARKDOWN,
         )
+    except AuthenticationError:
+        await safe_edit_or_send(
+            status_msg,
+            "⚠️ **Phiên đăng nhập Locket đã hết hạn.**\n"
+            "Vui lòng nhấn nút **[🔑 Đăng nhập Locket]** bên dưới để đăng nhập lại nhé!",
+            context,
+            chat_id,
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=get_main_keyboard(user_id),
+        )
     except LocketAPIError as e:
         await safe_edit_or_send(status_msg, f"❌ **Lỗi API Locket:** `{e}`", context, chat_id, parse_mode=ParseMode.MARKDOWN)
     except Exception as e:
@@ -678,6 +724,16 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chat_id,
             parse_mode=ParseMode.MARKDOWN,
         )
+    except AuthenticationError:
+        await safe_edit_or_send(
+            status_msg,
+            "⚠️ **Phiên đăng nhập Locket đã hết hạn.**\n"
+            "Vui lòng nhấn nút **[🔑 Đăng nhập Locket]** bên dưới để đăng nhập lại nhé!",
+            context,
+            chat_id,
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=get_main_keyboard(user_id),
+        )
     except Exception as e:
         logger.error(f"Lỗi khi xử lý video: {e}", exc_info=True)
         await safe_edit_or_send(status_msg, f"❌ **Lỗi khi đăng video:** `{e}`", context, chat_id, parse_mode=ParseMode.MARKDOWN)
@@ -690,9 +746,9 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Xử lý khi người dùng gửi ảnh dạng file không nén."""
+    """Xử lý khi người dùng gửi ảnh hoặc video dạng file không nén (Document)."""
     doc = update.message.document
-    if not doc or not doc.mime_type:
+    if not doc:
         return
 
     user_id = update.effective_user.id
@@ -709,9 +765,22 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if doc.mime_type.startswith("image/"):
+    mime = (doc.mime_type or "").lower()
+    fname = (doc.file_name or "").lower()
+
+    is_image = mime.startswith("image/") or fname.endswith((".jpg", ".jpeg", ".png", ".webp", ".heic"))
+    is_video = mime.startswith("video/") or fname.endswith((".mp4", ".mov", ".m4v", ".avi", ".mkv"))
+
+    if not is_image and not is_video:
+        await update.message.reply_text(
+            "⚠️ Bot hiện chỉ hỗ trợ đăng **Ảnh** (.jpg, .png, .heic) hoặc **Video** (.mp4, .mov) lên Locket.\n"
+            "Vui lòng gửi đúng định dạng ảnh hoặc video nhé!"
+        )
+        return
+
+    if is_image:
         status_msg = await update.message.reply_text("📥 Đang nhận ảnh gốc từ Document...")
-        ext = doc.file_name.split(".")[-1] if doc.file_name and "." in doc.file_name else "jpg"
+        ext = fname.split(".")[-1] if "." in fname else "jpg"
         temp_file_path = TEMP_DIR / f"doc_{uuid.uuid4().hex[:8]}.{ext}"
 
         try:
@@ -735,8 +804,97 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 chat_id,
                 parse_mode=ParseMode.MARKDOWN,
             )
+        except AuthenticationError:
+            await safe_edit_or_send(
+                status_msg,
+                "⚠️ **Phiên đăng nhập Locket đã hết hạn.**\n"
+                "Vui lòng nhấn nút **[🔑 Đăng nhập Locket]** bên dưới để đăng nhập lại nhé!",
+                context,
+                chat_id,
+                parse_mode=ParseMode.MARKDOWN,
+                reply_markup=get_main_keyboard(user_id),
+            )
         except Exception as e:
             await safe_edit_or_send(status_msg, f"❌ Lỗi: `{e}`", context, chat_id, parse_mode=ParseMode.MARKDOWN)
+        finally:
+            if temp_file_path.exists():
+                try:
+                    temp_file_path.unlink()
+                except Exception:
+                    pass
+
+    elif is_video:
+        if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+            await update.message.reply_text("⚠️ Video quá nặng (vượt quá 20MB). Locket hỗ trợ video ngắn tốt nhất dưới 10-15MB.")
+            return
+
+        status_msg = await update.message.reply_text("📥 Đang nhận video file từ Telegram...")
+        ext = fname.split(".")[-1] if "." in fname else "mp4"
+        temp_file_path = TEMP_DIR / f"doc_vid_{uuid.uuid4().hex[:8]}.{ext}"
+
+        try:
+            tg_file = await context.bot.get_file(doc.file_id)
+            await tg_file.download_to_drive(custom_path=temp_file_path)
+
+            raw_caption = update.message.caption or ""
+            icon, clean_caption = extract_emoji_and_caption(raw_caption)
+
+            await safe_edit_or_send(status_msg, "🎬 Đang chuẩn bị nén & upload video lên Locket...", context, chat_id)
+
+            loop = asyncio.get_running_loop()
+            last_edit = [0.0]
+
+            def on_video_progress(pct, text):
+                now = time.time()
+                if now - last_edit[0] >= 2.5 or pct == 100:
+                    last_edit[0] = now
+                    filled = min(10, max(0, pct // 10))
+                    bar = "█" * filled + "░" * (10 - filled)
+                    msg_text = (
+                        f"🎬 **Đang nén video chuẩn Apple HEVC ({pct}%):**\n"
+                        f"`[{bar}]` {pct}%\n\n"
+                        f"💡 _Locket giới hạn < 6MB nên bot đang tự động ép dung lượng giữ trọn độ nét Full HD..._"
+                    )
+                    async def _update_progress():
+                        try:
+                            await status_msg.edit_text(msg_text, parse_mode=ParseMode.MARKDOWN)
+                        except Exception:
+                            pass
+                    asyncio.run_coroutine_threadsafe(_update_progress(), loop)
+
+            kwargs = {
+                "video": str(temp_file_path),
+                "caption": clean_caption,
+                "progress_callback": on_video_progress,
+            }
+            if icon:
+                kwargs["icon"] = icon
+
+            moment = await asyncio.to_thread(client.moments.post, **kwargs)
+            moment_id = moment.get("canonical_uid", moment.get("uid", "Thành công"))
+
+            await safe_edit_or_send(
+                status_msg,
+                f"✅ **Đã đăng video lên Locket thành công!** 🎥\n\n"
+                f"• **Moment ID:** `{moment_id}`\n"
+                f"• **Caption:** {clean_caption or '(Không có)'}\n",
+                context,
+                chat_id,
+                parse_mode=ParseMode.MARKDOWN,
+            )
+        except AuthenticationError:
+            await safe_edit_or_send(
+                status_msg,
+                "⚠️ **Phiên đăng nhập Locket đã hết hạn.**\n"
+                "Vui lòng nhấn nút **[🔑 Đăng nhập Locket]** bên dưới để đăng nhập lại nhé!",
+                context,
+                chat_id,
+                parse_mode=ParseMode.MARKDOWN,
+                reply_markup=get_main_keyboard(user_id),
+            )
+        except Exception as e:
+            logger.error(f"Lỗi khi xử lý video document: {e}", exc_info=True)
+            await safe_edit_or_send(status_msg, f"❌ **Lỗi khi đăng video:** `{e}`", context, chat_id, parse_mode=ParseMode.MARKDOWN)
         finally:
             if temp_file_path.exists():
                 try:
@@ -817,7 +975,7 @@ def run_bot():
     # 4. Đăng ký nhận file ảnh / video / document
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.VIDEO, handle_video))
-    app.add_handler(MessageHandler(filters.Document.IMAGE, handle_document))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
 
     # 5. Phản hồi các tin nhắn văn bản tự do
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_message_handler))
@@ -850,8 +1008,13 @@ def main():
             logger.info("Bot đã dừng bởi người dùng (KeyboardInterrupt).")
             break
         except Exception as e:
-            logger.error(f"Bot gặp sự cố ({e}). Đang tự động kết nối lại sau 5 giây...", exc_info=True)
-            time.sleep(5)
+            err_str = str(e)
+            if "Conflict" in err_str or "getUpdates" in err_str:
+                logger.error("⚠️ PHÁT HIỆN XUNG ĐỘT (409 Conflict): Có một phiên bản bot khác đang chạy đồng thời (trên Render.com hoặc máy tính khác). Bot sẽ thử lại sau 10 giây...")
+                time.sleep(10)
+            else:
+                logger.error(f"Bot gặp sự cố ({e}). Đang tự động kết nối lại sau 5 giây...", exc_info=True)
+                time.sleep(5)
 
 
 if __name__ == "__main__":
