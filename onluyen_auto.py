@@ -1,4 +1,6 @@
 import logging
+import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -17,6 +19,39 @@ logger = logging.getLogger("OnluyenAuto")
 
 ONLUYEN_URL = "https://app.onluyen.vn/school/student/assignment"
 CDP_URL = "http://127.0.0.1:9222"
+CHROME_DEBUG_DIR = Path(__file__).resolve().parent / ".chrome_debug"
+_SKIP_COPY_DIRS = {
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "CacheStorage",
+    "GrShaderCache",
+    "ShaderCache",
+}
+
+
+def _sync_default_profile_if_needed() -> None:
+    """Copy profile Chrome Default (bỏ cache) sang .chrome_debug để mở được port 9222."""
+    if (CHROME_DEBUG_DIR / "Default").exists():
+        return
+    src_root = Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "User Data"
+    src_default = src_root / "Default"
+    CHROME_DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+    if (src_root / "Local State").exists():
+        try:
+            shutil.copy2(src_root / "Local State", CHROME_DEBUG_DIR / "Local State")
+        except Exception:
+            pass
+    if src_default.exists():
+        shutil.copytree(
+            src_default,
+            CHROME_DEBUG_DIR / "Default",
+            ignore=lambda _d, names: [n for n in names if n in _SKIP_COPY_DIRS],
+            dirs_exist_ok=True,
+            ignore_dangling_symlinks=True,
+        )
 
 
 def _find_chrome_exe() -> Path:
@@ -38,26 +73,23 @@ def is_cdp_ready() -> bool:
 
 
 def ensure_chrome_cdp() -> None:
-    """Đảm bảo Chrome đang chạy với --remote-debugging-port=9222."""
+    """Đảm bảo Chrome đang chạy với --remote-debugging-port=9222 (dùng .chrome_debug)."""
     if is_cdp_ready():
         return
 
     chrome_exe = _find_chrome_exe()
-    # Nếu Chrome đang mở mà chưa bật port 9222, đóng nhẹ rồi mở lại kèm --restore-last-session
-    subprocess.run(
-        ["taskkill", "/IM", "chrome.exe", "/F"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        creationflags=CREATE_NO_WINDOW,
-        timeout=10,
-    )
-    time.sleep(1.0)
+    try:
+        _sync_default_profile_if_needed()
+    except Exception as exc:
+        logger.warning("Không copy hết được profile Chrome (%s), dùng profile debug mới.", exc)
+        CHROME_DEBUG_DIR.mkdir(parents=True, exist_ok=True)
 
     subprocess.Popen(
         [
             str(chrome_exe),
             "--remote-debugging-port=9222",
-            "--restore-last-session",
+            f"--user-data-dir={CHROME_DEBUG_DIR}",
+            "--no-first-run",
             ONLUYEN_URL,
         ],
         stdin=subprocess.DEVNULL,
@@ -66,7 +98,7 @@ def ensure_chrome_cdp() -> None:
         creationflags=CREATE_NO_WINDOW,
     )
 
-    for _ in range(20):
+    for _ in range(24):
         if is_cdp_ready():
             return
         time.sleep(0.5)

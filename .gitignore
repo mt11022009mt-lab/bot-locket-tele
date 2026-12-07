@@ -6,6 +6,7 @@ sessions/
 *.json
 temp_media/
 *.log
+.chrome_debug/
 
 # Python cache
 __pycache__/
