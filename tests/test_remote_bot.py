@@ -149,6 +149,27 @@ class TestBotSecurityAndHelpers(unittest.TestCase):
         for ch in chunks:
             self.assertLessEqual(len(ch), 1000)
 
+    def test_shutdown_confirm_callback_enqueues_shell_task(self):
+        async def _run():
+            fresh_store = TaskStore()
+            query = MagicMock()
+            query.from_user.id = 5678948474
+            query.data = "sys:shutdown_confirm"
+            query.message.chat_id = 5678948474
+            query.answer = AsyncMock()
+            query.edit_message_text = AsyncMock()
+            update = MagicMock()
+            update.callback_query = query
+
+            with patch.object(bot, "ALLOWED_USER_IDS", {5678948474}), patch.object(bot, "STORE", fresh_store):
+                await bot.project_callback(update, MagicMock())
+                recent = fresh_store.list_recent(1)
+                self.assertEqual(len(recent), 1)
+                self.assertEqual(recent[0]["kind"], "shell")
+                self.assertEqual(recent[0]["prompt"], "shutdown /s /t 15")
+
+        asyncio.run(_run())
+
 
 class TestWorkerHelpers(unittest.TestCase):
     def test_resolve_project_and_shell(self):

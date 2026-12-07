@@ -198,10 +198,12 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "• /tele <yêu cầu> — Giao thẳng vào dự án Bot Telegram\n"
         "• /mess <yêu cầu> — Giao thẳng vào dự án Bot Messenger\n"
         "• /cmd <lệnh> — Chạy lệnh PowerShell trực tiếp (vd: /cmd git status)\n\n"
-        "3. Quản lý hàng đợi:\n"
+        "3. Quản lý hàng đợi & Điều khiển máy:\n"
         "• /projects — Chọn dự án mặc định\n"
         "• /tasks — Xem 10 task gần nhất\n"
         "• /cancel <id> — Hủy task đang chờ/chạy\n"
+        "• /shutdown — Tắt máy tính Windows từ xa (có xác nhận)\n"
+        "• /abortshutdown — Hủy lệnh tắt máy nếu bấm nhầm\n"
         "• /myid — Xem Telegram User ID"
     )
     await update.message.reply_text(text, reply_markup=get_main_keyboard())
@@ -285,6 +287,29 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 f"✅ Đã chuyển dự án mặc định sang: {key} ({PROJECTS[key]['name']})\n"
                 f"Đường dẫn: {PROJECTS[key]['path']}"
             )
+    elif data == "sys:shutdown_confirm":
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="shell",
+            project="scratch",
+            prompt="shutdown /s /t 15",
+        )
+        worker = STORE.get_worker_status()
+        note = (
+            "⏳ Worker đang Online — máy sẽ tắt sau 15 giây khi nhận lệnh!"
+            if worker["online"]
+            else "📥 Worker đang Offline — lệnh đã xếp hàng."
+        )
+        await query.answer("Đã gửi lệnh tắt máy!")
+        await query.edit_message_text(
+            f"🔴 Đã xác nhận TẮT MÁY TÍNH (Task #{task['id']})\n"
+            f"{note}\n"
+            f"Nếu bấm nhầm trong lúc đếm ngược, gõ ngay /abortshutdown"
+        )
+    elif data == "sys:shutdown_cancel":
+        await query.answer("Đã hủy")
+        await query.edit_message_text("❌ Đã hủy thao tác tắt máy.")
 
 
 async def use_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -401,6 +426,34 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.message.reply_text(f"🚫 Task #{tid} -> trạng thái: {task['status']}")
 
 
+async def shutdown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+
+    worker = STORE.get_worker_status()
+    w_note = "🟢 Worker đang Online" if worker["online"] else "🔴 Worker đang Offline"
+    buttons = [
+        [InlineKeyboardButton("🔴 Xác nhận TẮT MÁY (15s)", callback_data="sys:shutdown_confirm")],
+        [InlineKeyboardButton("❌ Hủy", callback_data="sys:shutdown_cancel")],
+    ]
+    await update.message.reply_text(
+        f"⚠️ BẠN CHẮC CHẮN MUỐN TẮT MÁY WINDOWS?\n({w_note})",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
+async def abort_shutdown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+
+    await enqueue_and_reply(
+        update,
+        kind="shell",
+        project="scratch",
+        prompt="shutdown /a",
+    )
+
+
 async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
@@ -422,6 +475,8 @@ async def post_init_callback(app: Application) -> None:
         BotCommand("tasks", "Xem danh sách task"),
         BotCommand("wake", "Đánh thức các service"),
         BotCommand("cancel", "Hủy task theo ID"),
+        BotCommand("shutdown", "Tắt máy tính Windows từ xa"),
+        BotCommand("abortshutdown", "Hủy lệnh tắt máy"),
         BotCommand("help", "Hướng dẫn sử dụng"),
         BotCommand("myid", "Xem Telegram User ID"),
     ]
@@ -446,6 +501,8 @@ def run_bot() -> None:
     app.add_handler(CommandHandler("cmd", cmd_command))
     app.add_handler(CommandHandler("tasks", tasks_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
+    app.add_handler(CommandHandler("shutdown", shutdown_command))
+    app.add_handler(CommandHandler("abortshutdown", abort_shutdown_command))
 
     for proj_key in ("zalo", "web", "tele", "mess", "scratch"):
         app.add_handler(CommandHandler(proj_key, make_project_shortcut(proj_key)))
