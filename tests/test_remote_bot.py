@@ -282,6 +282,19 @@ class TestWorkerRouting(unittest.TestCase):
         self.assertEqual(status, "done")
         self.assertEqual(m.call_args.kwargs.get("creationflags"), worker.CREATE_NO_WINDOW)
 
+    def test_agy_quota_and_onluyen_tasks(self):
+        with mock.patch.object(worker, "check_antigravity_quota", return_value="quota ok") as mq:
+            s1, o1, _ = worker.execute_task(self._task("agy_quota"))
+        self.assertEqual(s1, "done")
+        self.assertEqual(o1, "quota ok")
+        mq.assert_called_once()
+
+        with mock.patch.object(worker, "check_onluyen_assignments", return_value="onluyen ok") as mo:
+            s2, o2, _ = worker.execute_task(self._task("onluyen"))
+        self.assertEqual(s2, "done")
+        self.assertEqual(o2, "onluyen ok")
+        mo.assert_called_once()
+
 
 # -------------------------------------------------------------
 # bot: bỏ Codex & nút Tiến trình AI, có nút Theo dõi phiên này

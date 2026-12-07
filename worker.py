@@ -12,6 +12,8 @@ import httpx
 from agy_bridge import (
     TranscriptWatcher,
     capture_screen_to_file,
+    check_antigravity_quota,
+    check_onluyen_assignments,
     create_new_antigravity_chat,
     list_recent_conversations,
     list_recent_scratch_files,
@@ -175,6 +177,20 @@ def execute_task(
             return "done", msg, ""
         except Exception as exc:
             return "failed", "", f"Lỗi tạo phiên mới Antigravity: {exc}"
+
+    if kind == "agy_quota":
+        try:
+            msg = check_antigravity_quota(task["chat_id"])
+            return "done", msg, ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi kiểm tra Quota Antigravity: {exc}"
+
+    if kind == "onluyen":
+        try:
+            msg = check_onluyen_assignments(task["chat_id"])
+            return "done", msg, ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi kiểm tra bài tập Onluyen: {exc}"
 
     if kind == "agy_follow":
         conv_id = prompt.strip()

@@ -365,6 +365,109 @@ def create_new_antigravity_chat(chat_id: int) -> str:
     return "Đã tạo phiên chat mới trên Antigravity và chuyển theo dõi sang phiên mới."
 
 
+def get_today_token_usage_summary() -> str:
+    """Tính nhanh tổng token đã ghi trong transcript.jsonl hôm nay."""
+    if not ANTIGRAVITY_BRAIN_DIR.exists():
+        return ""
+    today = datetime.now().date()
+    in_tok = 0
+    out_tok = 0
+    cache_tok = 0
+    for log_path in ANTIGRAVITY_BRAIN_DIR.glob("*/.system_generated/logs/transcript.jsonl"):
+        try:
+            if datetime.fromtimestamp(log_path.stat().st_mtime).date() != today:
+                continue
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"input_tokens"' not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    in_tok += int(obj.get("input_tokens") or 0)
+                    out_tok += int(obj.get("output_tokens") or 0)
+                    cache_tok += int(obj.get("cache_read_tokens") or 0)
+        except Exception:
+            continue
+    return (
+        f"📊 Token hôm nay: Input {in_tok:,} | Output {out_tok:,} | Cache {cache_tok:,}"
+    )
+
+
+def check_antigravity_quota(chat_id: int) -> str:
+    """Mở bảng Settings/Quota trong Antigravity IDE rồi chụp màn hình gửi về Telegram."""
+    focus_and_send_keys_to_antigravity(
+        text_to_paste="Antigravity: Open Settings",
+        shortcut_keys="^+p",
+        press_enter=True,
+    )
+    time.sleep(1.5)
+    usage_line = get_today_token_usage_summary()
+    shot = capture_screen_to_file()
+    try:
+        caption = "📊 Bảng Settings / Quota Antigravity"
+        if usage_line:
+            caption = f"{caption}\n{usage_line}"
+        send_photo_to_telegram(chat_id, shot, caption=caption)
+    finally:
+        shot.unlink(missing_ok=True)
+    return usage_line or "Đã mở bảng Quota Antigravity và gửi ảnh về Telegram."
+
+
+ONLUYEN_URL = "https://app.onluyen.vn/school/student/assignment"
+
+
+def check_onluyen_assignments(chat_id: int) -> str:
+    """Mở trang bài tập Onluyen trên Chrome đang đăng nhập sẵn và chụp gửi về Telegram."""
+    chrome_candidates = [
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+    ]
+    chrome_exe = next((p for p in chrome_candidates if p.exists()), None)
+    if chrome_exe:
+        subprocess.Popen(
+            [str(chrome_exe), ONLUYEN_URL],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    else:
+        os.startfile(ONLUYEN_URL)
+
+    # Đưa cửa sổ Chrome lên trên cùng và đợi trang tải xong danh sách bài tập
+    time.sleep(1.5)
+    focus_ps = r"""
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class ChromeWinApi {
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}
+"@
+$proc = Get-Process -Name "chrome" -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if ($proc) {
+    [ChromeWinApi]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null
+    [ChromeWinApi]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
+}
+"""
+    _run_ps(focus_ps, timeout=10)
+    time.sleep(4.5)
+
+    shot = capture_screen_to_file()
+    try:
+        send_photo_to_telegram(
+            chat_id,
+            shot,
+            caption=f"📚 Bài tập Onluyen ({ONLUYEN_URL})",
+        )
+    finally:
+        shot.unlink(missing_ok=True)
+    return "Đã mở trang bài tập Onluyen trên Chrome và gửi ảnh về Telegram."
+
+
 def send_text_to_telegram(chat_id: int, text: str) -> None:
     token = get_bot_token()
     if not token or not text.strip():

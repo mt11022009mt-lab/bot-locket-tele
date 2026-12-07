@@ -107,6 +107,7 @@ def split_message(text: str, max_len: int = 3800) -> list[str]:
 def get_main_keyboard() -> ReplyKeyboardMarkup:
     keyboard = [
         ["🤖 Antigravity", "📊 Trạng thái Live"],
+        ["📚 Bài tập Onluyen", "📊 Quota Antigravity"],
         ["📥 Lấy File về Tele", "📸 Chụp màn hình"],
         ["💻 Hệ thống"],
     ]
@@ -793,6 +794,18 @@ async def screen_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await enqueue_and_reply(update, kind="screen", prompt="Chụp màn hình máy Windows")
 
 
+async def quota_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    await enqueue_and_reply(update, kind="agy_quota", prompt="Mở bảng Quota Antigravity")
+
+
+async def onluyen_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    await enqueue_and_reply(update, kind="onluyen", prompt="Kiểm tra bài tập cần làm trên Onluyen")
+
+
 async def agysync_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
@@ -1008,6 +1021,8 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("agysync", agysync_command))
     app.add_handler(CommandHandler("getfile", getfile_command))
     app.add_handler(CommandHandler("screen", screen_command))
+    app.add_handler(CommandHandler("quota", quota_command))
+    app.add_handler(CommandHandler("onluyen", onluyen_command))
     app.add_handler(CommandHandler("cmd", cmd_command))
     app.add_handler(CommandHandler("tasks", tasks_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
@@ -1019,6 +1034,8 @@ def build_application() -> Application:
 
     app.add_handler(MessageHandler(filters.Regex("^🤖 Antigravity$"), anti_menu_command))
     app.add_handler(MessageHandler(filters.Regex("^📊 Trạng thái Live$"), status_command))
+    app.add_handler(MessageHandler(filters.Regex("^📚 Bài tập Onluyen$"), onluyen_command))
+    app.add_handler(MessageHandler(filters.Regex("^📊 Quota Antigravity$"), quota_command))
     app.add_handler(MessageHandler(filters.Regex("^📥 Lấy File về Tele$"), files_menu_command))
     app.add_handler(MessageHandler(filters.Regex("^📸 Chụp màn hình$"), screen_command))
     app.add_handler(MessageHandler(filters.Regex("^💻 Hệ thống$"), system_menu_command))
