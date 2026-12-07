@@ -123,19 +123,27 @@ def _get_or_open_onluyen_page(browser: Any):
 
 
 def _scan_pending_assignments(page: Any) -> list[str]:
-    """Quét DOM trang assignment xem có bài tập nào trong tab 'Cần làm' không."""
+    """Quét DOM trang assignment xem có bài tập nào đang 'Chưa làm' / 'Đang làm' không."""
     js = r"""
 () => {
-  const buttons = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
-  const todoTab = buttons.find(el => (el.innerText || '').trim() === 'Cần làm');
+  const clickables = Array.from(document.querySelectorAll('button, a, div, span'));
+  const todoTab = clickables.find(el => (el.innerText || '').trim() === 'Cần làm');
   if (todoTab) todoTab.click();
-  const actionLabels = ['Làm bài', 'Bắt đầu làm', 'Tiếp tục', 'Làm lại'];
+
+  const statusLabels = ['Chưa làm', 'Đang làm', 'Làm bài', 'Bắt đầu làm', 'Tiếp tục'];
+  const badges = Array.from(document.querySelectorAll('div, span, button, a')).filter(el => {
+    if (el.children.length > 0) return false;
+    const t = (el.innerText || '').trim();
+    return statusLabels.includes(t);
+  });
+
   const found = [];
-  for (const el of buttons) {
-    const txt = (el.innerText || '').trim();
-    if (actionLabels.some(lbl => txt === lbl || txt.includes(lbl))) {
-      const card = el.closest('[class*="card"], [class*="item"], tr, li, div') || el.parentElement;
-      const title = card ? (card.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 100) : txt;
+  const seen = new Set();
+  for (const el of badges) {
+    const card = el.closest('[class*="card"], [class*="item"], [class*="assignment"], tr, li') || el.parentElement?.parentElement || el.parentElement;
+    const title = card ? (card.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120) : (el.innerText || '').trim();
+    if (title && !seen.has(title)) {
+      seen.add(title);
       found.push(title);
     }
   }
@@ -205,17 +213,17 @@ def check_onluyen_via_cdp(chat_id: int) -> str:
         items = _scan_pending_assignments(page)
         page.wait_for_timeout(500)
 
-        # Nếu có bài tập, cuộn tới nút bài tập đầu tiên để chụp đúng chỗ có bài; còn không thì chụp đầu trang
+        # Nếu có bài tập, cuộn tới thẻ 'Chưa làm' / 'Đang làm' đầu tiên để chụp đúng chỗ có bài
         if items:
             page.evaluate(
                 """() => {
-                  const labels = ['Làm bài', 'Bắt đầu làm', 'Tiếp tục', 'Làm lại'];
-                  const btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
-                  const first = btns.find(el => labels.some(l => (el.innerText || '').trim().includes(l)));
+                  const labels = ['Chưa làm', 'Đang làm', 'Làm bài', 'Bắt đầu làm', 'Tiếp tục'];
+                  const els = Array.from(document.querySelectorAll('div, span, button, a'));
+                  const first = els.find(el => el.children.length === 0 && labels.includes((el.innerText || '').trim()));
                   if (first) first.scrollIntoView({ block: 'center' });
                 }"""
             )
-            page.wait_for_timeout(300)
+            page.wait_for_timeout(400)
 
         shot = _take_page_screenshot(page, full_page=False)
         try:
@@ -330,28 +338,34 @@ def solve_onluyen_via_cdp(chat_id: int) -> str:
             f"📚 Tìm thấy {len(items)} bài cần làm. Đang mở bài đầu tiên và bấm tool Onluyen AI...",
         )
 
-        # Click nút Làm bài / Bắt đầu làm đầu tiên
+        # Click vào thẻ bài tập 'Chưa làm' / 'Đang làm' đầu tiên
         clicked_start = page.evaluate(
             """() => {
-              const labels = ['Làm bài', 'Bắt đầu làm', 'Tiếp tục'];
-              const btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
+              const labels = ['Chưa làm', 'Đang làm', 'Làm bài', 'Bắt đầu làm', 'Tiếp tục'];
+              const els = Array.from(document.querySelectorAll('div, span, button, a'));
               for (const lbl of labels) {
-                const b = btns.find(el => (el.innerText || '').trim().includes(lbl));
-                if (b) { b.click(); return lbl; }
+                const badge = els.find(el => el.children.length === 0 && (el.innerText || '').trim() === lbl);
+                if (badge) {
+                  badge.scrollIntoView({ block: 'center' });
+                  const card = badge.closest('[class*="card"], [class*="item"], [class*="assignment"], a, button') || badge;
+                  card.click();
+                  if (card !== badge) badge.click();
+                  return lbl;
+                }
               }
               return '';
             }"""
         )
         page.wait_for_timeout(3000)
 
-        # Nếu vào trang chi tiết có thêm nút 'Bắt đầu làm' / 'Làm bài' thì bấm tiếp
+        # Vào trang chi tiết -> bấm nút 'Bắt đầu làm' / 'Làm bài' / 'Tiếp tục' nếu có
         page.evaluate(
             """() => {
-              const labels = ['Bắt đầu làm', 'Làm bài', 'Bắt đầu'];
-              const btns = Array.from(document.querySelectorAll('button, a'));
+              const labels = ['Bắt đầu làm', 'Bắt đầu làm bài', 'Làm bài', 'Làm tiếp', 'Tiếp tục', 'Bắt đầu'];
+              const btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
               for (const lbl of labels) {
-                const b = btns.find(el => (el.innerText || '').trim() === lbl);
-                if (b) { b.click(); return true; }
+                const b = btns.find(el => (el.innerText || '').trim() === lbl || (el.innerText || '').trim().includes(lbl));
+                if (b && b.offsetParent !== null) { b.click(); return true; }
               }
               return false;
             }"""
