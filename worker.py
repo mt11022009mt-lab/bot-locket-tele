@@ -29,13 +29,16 @@ if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
+_worker_handlers: list[logging.Handler] = [
+    logging.FileHandler(BASE_DIR / "worker.log", encoding="utf-8")
+]
+if sys.stdout is not None:
+    _worker_handlers.append(logging.StreamHandler(sys.stdout))
+
 logging.basicConfig(
     format="%(asctime)s - [WORKER] %(levelname)s: %(message)s",
     level=logging.INFO,
-    handlers=[
-        logging.FileHandler(BASE_DIR / "worker.log", encoding="utf-8"),
-        logging.StreamHandler(sys.stdout),
-    ],
+    handlers=_worker_handlers,
 )
 logger = logging.getLogger("AntigravityWorker")
 
