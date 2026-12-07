@@ -338,52 +338,40 @@ def solve_onluyen_via_cdp(chat_id: int) -> str:
             f"📚 Tìm thấy {len(items)} bài cần làm. Đang mở bài đầu tiên và bấm tool Onluyen AI...",
         )
 
-        # Click vào thẻ bài tập 'Chưa làm' / 'Đang làm' đầu tiên
-        clicked_start = page.evaluate(
-            """() => {
-              const labels = ['Chưa làm', 'Đang làm', 'Làm bài', 'Bắt đầu làm', 'Tiếp tục'];
-              const els = Array.from(document.querySelectorAll('div, span, button, a'));
-              for (const lbl of labels) {
-                const badge = els.find(el => el.children.length === 0 && (el.innerText || '').trim() === lbl);
-                if (badge) {
-                  badge.scrollIntoView({ block: 'center' });
-                  const card = badge.closest('[class*="card"], [class*="item"], [class*="assignment"], a, button') || badge;
-                  card.click();
-                  if (card !== badge) badge.click();
-                  return lbl;
-                }
-              }
-              return '';
-            }"""
-        )
+        # Click vào thẻ bài tập 'Chưa làm' / 'Đang làm' đầu tiên bằng Playwright locator thật
+        clicked_start = ""
+        for lbl in ("Chưa làm", "Đang làm"):
+            loc = page.get_by_text(lbl, exact=True)
+            if loc.count() > 0:
+                loc.first.scroll_into_view_if_needed()
+                loc.first.click(timeout=5000)
+                clicked_start = lbl
+                break
         page.wait_for_timeout(3000)
 
-        # Vào trang chi tiết -> bấm nút 'Bắt đầu làm' / 'Làm bài' / 'Tiếp tục' nếu có
-        page.evaluate(
-            """() => {
-              const labels = ['Bắt đầu làm', 'Bắt đầu làm bài', 'Làm bài', 'Làm tiếp', 'Tiếp tục', 'Bắt đầu'];
-              const btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
-              for (const lbl of labels) {
-                const b = btns.find(el => (el.innerText || '').trim() === lbl || (el.innerText || '').trim().includes(lbl));
-                if (b && b.offsetParent !== null) { b.click(); return true; }
-              }
-              return false;
-            }"""
-        )
-        page.wait_for_timeout(3000)
+        # Vào trang chi tiết -> đợi tối đa 6s và bấm đúng button 'Bắt đầu' / 'Bắt đầu làm' / 'Làm bài'
+        for _ in range(12):
+            started = False
+            for lbl in ("Bắt đầu làm", "Bắt đầu", "Làm bài", "Làm tiếp", "Tiếp tục"):
+                btn = page.locator(f"button:has-text('{lbl}'), a:has-text('{lbl}')")
+                if btn.count() > 0 and btn.first.is_visible():
+                    btn.first.click(timeout=5000)
+                    started = True
+                    break
+            if started:
+                break
+            page.wait_for_timeout(500)
+        page.wait_for_timeout(3500)
 
         initial_state = _read_page_progress_state(page)
         had_finish_initially = bool(initial_state.get("hasFinish"))
 
-        # Bấm nút 'Tự Động Điền Siêu Tốc' của Onluyen AI v2.4 MAX
-        tool_clicked = page.evaluate(
-            """() => {
-              const els = Array.from(document.querySelectorAll('button, div, span'));
-              const btn = els.find(el => (el.innerText || '').includes('Tự Động Điền Siêu Tốc'));
-              if (btn) { btn.click(); return true; }
-              return false;
-            }"""
-        )
+        # Bấm đúng <button> 'Tự Động Điền Siêu Tốc' (không bấm nhầm div cha ngoài)
+        tool_clicked = False
+        ai_btn = page.locator("button:has-text('Tự Động Điền Siêu Tốc')")
+        if ai_btn.count() > 0:
+            ai_btn.first.click(timeout=5000)
+            tool_clicked = True
         if not tool_clicked:
             shot = _take_page_screenshot(page, full_page=False)
             try:
