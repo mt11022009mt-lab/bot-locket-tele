@@ -1012,16 +1012,6 @@ async def post_init_callback(app: Application) -> None:
         BotCommand("start", "Làm mới bàn phím nút bấm điều khiển"),
     ]
     await app.bot.set_my_commands(commands)
-    for uid in ALLOWED_USER_IDS:
-        try:
-            await app.bot.send_message(
-                chat_id=uid,
-                text="🔄 Bot đã cập nhật menu mới: bỏ chế độ chạy ngầm, mọi tin nhắn bắn THẲNG vào Antigravity IDE!\n"
-                     "Vào 🤖 Antigravity → chọn phiên → 📌 Theo dõi phiên này để nhận câu trả lời về Telegram.",
-                reply_markup=get_main_keyboard(),
-            )
-        except Exception as exc:
-            logger.debug("Không gửi được bàn phím mới cho %s: %s", uid, exc)
 
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:

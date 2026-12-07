@@ -266,6 +266,16 @@ class TestWorkerRouting(unittest.TestCase):
         self.assertEqual(status, "done")
         m.assert_called_once_with(True)
 
+        with mock.patch.object(worker, "is_agy_sync_enabled", return_value=True), \
+                mock.patch.object(worker, "set_agy_sync_enabled", return_value=False) as mt:
+            s2, o2, _ = worker.execute_task(self._task("agy_sync", "toggle"))
+        self.assertEqual(s2, "done")
+        mt.assert_called_once_with(False)
+
+    def test_focus_ps_has_no_double_braces(self):
+        self.assertNotIn("{{", agy_bridge._FOCUS_ANTIGRAVITY_PS)
+        self.assertNotIn("}}", agy_bridge._FOCUS_ANTIGRAVITY_PS)
+
     def test_screen_task_sends_photo(self):
         fake_shot = Path("fake.png")
         with mock.patch.object(worker, "capture_screen_to_file", return_value=fake_shot), \

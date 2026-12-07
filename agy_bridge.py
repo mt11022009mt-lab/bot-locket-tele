@@ -188,16 +188,16 @@ _FOCUS_ANTIGRAVITY_PS = r"""
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
-public class WinApiFocus {{
+public class WinApiFocus {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-}}
+}
 "@
-$proc = Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowHandle -ne 0 }} | Select-Object -First 1
-if (-not $proc) {{
+$proc = Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if (-not $proc) {
     Write-Error "Khong tim thay cua so Antigravity dang mo tren man hinh."
     exit 2
-}}
+}
 [WinApiFocus]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null
 [WinApiFocus]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
 """

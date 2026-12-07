@@ -155,36 +155,39 @@ def _take_page_screenshot(page: Any, full_page: bool = False) -> Path:
     return shot
 
 
-def _take_scrolled_screenshots(page: Any, max_shots: int = 4) -> list[Path]:
-    """Chụp trang hiện tại và tự động cuộn container có thanh cuộn dọc cho tới đáy."""
-    shots: list[Path] = []
-    for idx in range(max_shots):
-        shots.append(_take_page_screenshot(page, full_page=False))
-        if idx == max_shots - 1:
-            break
-        scrolled = page.evaluate(
-            """() => {
-              const all = [document.scrollingElement, ...Array.from(document.querySelectorAll('div, main, section'))];
-              let target = null;
-              let bestSpan = 0;
-              for (const el of all) {
-                if (!el) continue;
-                const span = el.scrollHeight - el.clientHeight;
-                if (span > 60 && el.clientHeight > 200 && span > bestSpan) {
-                  bestSpan = span;
-                  target = el;
-                }
-              }
-              if (!target) return false;
-              const before = target.scrollTop;
-              target.scrollTop = Math.min(target.scrollHeight, before + Math.floor(target.clientHeight * 0.85));
-              return target.scrollTop > before + 10;
-            }"""
-        )
-        if not scrolled:
-            break
-        page.wait_for_timeout(500)
-    return shots
+def _scroll_all_to_load(page: Any) -> None:
+    """Cuộn hết trang từ trên xuống dưới để DOM render đủ các môn bên dưới rồi cuộn lại lên đầu."""
+    page.evaluate(
+        """() => {
+          const all = [document.scrollingElement, ...Array.from(document.querySelectorAll('div, main, section'))];
+          let target = null;
+          let bestSpan = 0;
+          for (const el of all) {
+            if (!el) continue;
+            const span = el.scrollHeight - el.clientHeight;
+            if (span > 60 && el.clientHeight > 200 && span > bestSpan) {
+              bestSpan = span;
+              target = el;
+            }
+          }
+          if (!target) return;
+          for (let y = 0; y <= target.scrollHeight; y += Math.max(300, Math.floor(target.clientHeight * 0.8))) {
+            target.scrollTop = y;
+          }
+          target.scrollTop = target.scrollHeight;
+        }"""
+    )
+    page.wait_for_timeout(600)
+    page.evaluate(
+        """() => {
+          const all = [document.scrollingElement, ...Array.from(document.querySelectorAll('div, main, section'))];
+          for (const el of all) {
+            if (el && el.scrollHeight - el.clientHeight > 60 && el.clientHeight > 200) {
+              el.scrollTop = 0;
+            }
+          }
+        }"""
+    )
 
 
 def check_onluyen_via_cdp(chat_id: int) -> str:
@@ -197,62 +200,70 @@ def check_onluyen_via_cdp(chat_id: int) -> str:
         page.goto(ONLUYEN_URL, wait_until="domcontentloaded", timeout=30000)
         page.wait_for_timeout(3500)
 
+        _scroll_all_to_load(page)
         items = _scan_pending_assignments(page)
-        page.wait_for_timeout(800)
+        page.wait_for_timeout(500)
 
-        shots = _take_scrolled_screenshots(page, max_shots=4)
+        # Nếu có bài tập, cuộn tới nút bài tập đầu tiên để chụp đúng chỗ có bài; còn không thì chụp đầu trang
+        if items:
+            page.evaluate(
+                """() => {
+                  const labels = ['Làm bài', 'Bắt đầu làm', 'Tiếp tục', 'Làm lại'];
+                  const btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
+                  const first = btns.find(el => labels.some(l => (el.innerText || '').trim().includes(l)));
+                  if (first) first.scrollIntoView({ block: 'center' });
+                }"""
+            )
+            page.wait_for_timeout(300)
+
+        shot = _take_page_screenshot(page, full_page=False)
         try:
             if not items:
-                for i, shot in enumerate(shots):
-                    cap = (
-                        "✅ Hiện không có bài tập nào cần làm trên Onluyen!"
-                        if i == 0
-                        else f"📚 Onluyen (trang {i + 1})"
-                    )
-                    send_photo_to_telegram(chat_id, shot, caption=cap)
-                return f"Không có bài tập nào cần làm trên Onluyen ({len(shots)} ảnh)."
+                send_photo_to_telegram(
+                    chat_id,
+                    shot,
+                    caption="✅ Đã quét hết toàn bộ các môn bên dưới — hiện không có bài tập nào cần làm trên Onluyen!",
+                )
+                return "Không có bài tập nào cần làm trên Onluyen."
 
             preview = "\n".join(f"• {it}" for it in items[:8])
             from agy_bridge import get_bot_token
 
             token = get_bot_token()
-            for i, shot in enumerate(shots):
-                if i == 0 and token:
-                    reply_markup = json.dumps(
-                        {
-                            "inline_keyboard": [
-                                [
-                                    {
-                                        "text": f"⚡ Tự động giải {len(items)} bài ngay",
-                                        "callback_data": "onluyen:solve",
-                                    }
-                                ]
+            if token:
+                reply_markup = json.dumps(
+                    {
+                        "inline_keyboard": [
+                            [
+                                {
+                                    "text": f"⚡ Tự động giải {len(items)} bài ngay",
+                                    "callback_data": "onluyen:solve",
+                                }
                             ]
-                        },
-                        ensure_ascii=False,
-                    )
-                    with httpx.Client(timeout=30.0) as client:
-                        with open(shot, "rb") as f:
-                            client.post(
-                                f"https://api.telegram.org/bot{token}/sendPhoto",
-                                data={
-                                    "chat_id": str(chat_id),
-                                    "caption": f"📚 Có {len(items)} bài tập cần làm trên Onluyen:\n{preview}"[:1000],
-                                    "reply_markup": reply_markup,
-                                },
-                                files={"photo": ("onluyen.png", f, "image/png")},
-                            )
-                else:
-                    cap = (
-                        f"📚 Có {len(items)} bài tập cần làm trên Onluyen:\n{preview}"[:1000]
-                        if i == 0
-                        else f"📚 Onluyen (trang {i + 1})"
-                    )
-                    send_photo_to_telegram(chat_id, shot, caption=cap)
-            return f"Tìm thấy {len(items)} bài tập cần làm ({len(shots)} ảnh)."
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+                with httpx.Client(timeout=30.0) as client:
+                    with open(shot, "rb") as f:
+                        client.post(
+                            f"https://api.telegram.org/bot{token}/sendPhoto",
+                            data={
+                                "chat_id": str(chat_id),
+                                "caption": f"📚 Có {len(items)} bài tập cần làm trên Onluyen:\n{preview}"[:1000],
+                                "reply_markup": reply_markup,
+                            },
+                            files={"photo": ("onluyen.png", f, "image/png")},
+                        )
+            else:
+                send_photo_to_telegram(
+                    chat_id,
+                    shot,
+                    caption=f"📚 Có {len(items)} bài tập cần làm trên Onluyen:\n{preview}"[:1000],
+                )
+            return f"Tìm thấy {len(items)} bài tập cần làm."
         finally:
-            for shot in shots:
-                shot.unlink(missing_ok=True)
+            shot.unlink(missing_ok=True)
 
 
 def is_zero_unanswered_modal(modal_text: str) -> bool:

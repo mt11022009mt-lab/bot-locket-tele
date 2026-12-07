@@ -14,6 +14,7 @@ from agy_bridge import (
     capture_screen_to_file,
     check_antigravity_quota,
     create_new_antigravity_chat,
+    is_agy_sync_enabled,
     list_recent_conversations,
     list_recent_scratch_files,
     send_document_to_telegram,
