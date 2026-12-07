@@ -62,6 +62,16 @@ STORE = TaskStore(state_file=BASE_DIR / "tasks_state.json")
 _main_loop: Optional[asyncio.AbstractEventLoop] = None
 _bot_app: Optional[Application] = None
 _agy_sessions_cache: dict[int, list[dict]] = {}
+_pending_agy_input: set[int] = set()
+
+LEGACY_BUTTON_TEXTS = {
+    "❌ Hủy thao tác",
+    "🔑 Đăng nhập Locket",
+    "👤 Thông tin tài khoản",
+    "👥 Danh sách bạn bè",
+    "📸 Hướng dẫn đăng bài",
+    "🚪 Đăng xuất",
+}
 
 
 def is_authorized(user_id: int) -> bool:
@@ -91,10 +101,28 @@ def split_message(text: str, max_len: int = 3800) -> list[str]:
 def get_main_keyboard() -> ReplyKeyboardMarkup:
     keyboard = [
         ["🤖 Antigravity", "📊 Trạng thái Live"],
-        ["⚙️ Tiến trình AI", "📋 Danh sách Task"],
-        ["🔄 Đánh thức Services", "❓ Hướng dẫn"],
+        ["📸 Chụp màn hình", "⚙️ Tiến trình AI"],
+        ["📋 Danh sách Task", "💻 Hệ thống"],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+
+def build_system_menu_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔄 Đánh thức Zalo & Web", callback_data="sys:wake"),
+                InlineKeyboardButton("📦 Git Status", callback_data="sys:git_status"),
+            ],
+            [
+                InlineKeyboardButton("📖 Hướng dẫn", callback_data="sys:help"),
+                InlineKeyboardButton("🟢 Hủy tắt máy", callback_data="sys:abort_shutdown"),
+            ],
+            [
+                InlineKeyboardButton("🔴 Tắt máy tính...", callback_data="sys:shutdown_ask"),
+            ],
+        ]
+    )
 
 
 def build_agy_menu_markup(sessions: list[dict]) -> InlineKeyboardMarkup:
@@ -106,8 +134,9 @@ def build_agy_menu_markup(sessions: list[dict]) -> InlineKeyboardMarkup:
         )
     buttons.append(
         [
-            InlineKeyboardButton("➕ Tạo phiên chat New", callback_data="agy:new"),
-            InlineKeyboardButton("📸 Chụp màn hình", callback_data="agy:screen"),
+            InlineKeyboardButton("➕ Phiên New", callback_data="agy:new"),
+            InlineKeyboardButton("✍️ Nhắn vào Anti", callback_data="agy:prompt"),
+            InlineKeyboardButton("📸 Chụp Anti", callback_data="agy:screen"),
         ]
     )
     return InlineKeyboardMarkup(buttons)
@@ -358,6 +387,27 @@ async def progress_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     )
 
 
+async def system_menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    worker = STORE.get_worker_status()
+    w_state = "🟢 Online" if worker["online"] else "🔴 Offline"
+    await update.message.reply_text(
+        f"💻 BẢNG ĐIỀU KHIỂN HỆ THỐNG\n• Windows Worker: {w_state}\n\nChọn thao tác nhanh bên dưới:",
+        reply_markup=build_system_menu_markup(),
+    )
+
+
+async def legacy_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    _pending_agy_input.discard(update.effective_chat.id)
+    await update.message.reply_text(
+        "🔄 Đã xóa bàn phím cũ và cập nhật menu điều khiển mới cho sếp!",
+        reply_markup=get_main_keyboard(),
+    )
+
+
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not is_authorized(query.from_user.id):
@@ -365,7 +415,58 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     data = query.data or ""
-    if data == "sys:shutdown_confirm":
+    if data == "sys:wake":
+        await query.answer("Đang đánh thức...")
+        results = await check_all_services(timeout=25.0)
+        lines = ["🔔 KẾT QUẢ ĐÁNH THỨC SERVICES\n"]
+        for item in results:
+            icon = "🟢" if item["ok"] else "🔴"
+            lines.append(f"{icon} {item['label']}: {item['detail']} ({item['latency_ms']}ms)")
+        await query.edit_message_text("\n".join(lines), reply_markup=build_system_menu_markup())
+    elif data == "sys:git_status":
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="shell",
+            project="scratch",
+            prompt="Get-ChildItem -Directory | ForEach-Object { if (Test-Path (Join-Path $_.FullName '.git')) { Write-Output ('=== ' + $_.Name + ' ==='); git -C $_.FullName status -s } }",
+        )
+        await query.answer("Đang check Git Status...")
+        await query.edit_message_text(f"📦 Đã gửi lệnh kiểm tra Git Status (Task #{task['id']})...")
+    elif data == "sys:help":
+        await query.answer()
+        await query.edit_message_text(
+            "📖 HƯỚNG DẪN NHANH\n"
+            "• 🤖 Antigravity: xem 5 phiên chat gần nhất, tạo phiên New, nhắn thẳng vào Anti.\n"
+            "• 📊 Trạng thái Live: check Bot Zalo TK2, Web BR-34 & máy Windows.\n"
+            "• 📸 Chụp màn hình: xem màn hình máy Windows ngay lập tức.\n"
+            "• Nhắn chữ bất kỳ / gửi ảnh-file: giao việc cho AI chạy ngầm.\n"
+            "• /cmd <lệnh>: chạy PowerShell trên máy.",
+            reply_markup=build_system_menu_markup(),
+        )
+    elif data == "sys:abort_shutdown":
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="shell",
+            project="scratch",
+            prompt="shutdown /a",
+        )
+        await query.answer("Đã gửi lệnh hủy tắt máy!")
+        await query.edit_message_text(f"🟢 Đã gửi lệnh hủy tắt máy (`shutdown /a`, Task #{task['id']}).")
+    elif data == "sys:shutdown_ask":
+        worker = STORE.get_worker_status()
+        w_note = "🟢 Worker đang Online" if worker["online"] else "🔴 Worker đang Offline"
+        buttons = [
+            [InlineKeyboardButton("❌ Không, giữ máy bật", callback_data="sys:shutdown_cancel")],
+            [InlineKeyboardButton("⚠️ ĐÚNG, TẮT MÁY (15s)", callback_data="sys:shutdown_confirm")],
+        ]
+        await query.answer()
+        await query.edit_message_text(
+            f"⚠️ XÁC NHẬN TẮT MÁY WINDOWS?\n({w_note})\n\nBấm nút đỏ bên dưới mới thực sự tắt máy:",
+            reply_markup=InlineKeyboardMarkup(buttons),
+        )
+    elif data == "sys:shutdown_confirm":
         task = STORE.enqueue(
             chat_id=query.message.chat_id,
             user_id=query.from_user.id,
@@ -450,6 +551,13 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.edit_message_text(
             f"➕ Đã gửi lệnh tạo phiên chat mới (Task #{task['id']}).\n"
             f"Worker sẽ mở phiên mới trên Antigravity và chụp màn hình gửi về đây!"
+        )
+    elif data == "agy:prompt":
+        _pending_agy_input.add(query.message.chat_id)
+        await query.answer("Gõ nội dung gửi vào Anti!")
+        await query.edit_message_text(
+            "✍️ Sếp hãy gõ tin nhắn tiếp theo để gửi THẲNG vào cửa sổ Antigravity đang mở.\n"
+            "(Gõ /cancelinput nếu đổi ý không gửi nữa)."
         )
     elif data == "agy:screen":
         task = STORE.enqueue(
@@ -618,11 +726,23 @@ async def abort_shutdown_command(update: Update, context: ContextTypes.DEFAULT_T
     )
 
 
+async def cancel_input_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    _pending_agy_input.discard(update.effective_chat.id)
+    await update.message.reply_text("❌ Đã hủy chế độ nhập cho Antigravity.", reply_markup=get_main_keyboard())
+
+
 async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
 
     text = (update.message.text or "").strip()
+    chat_id = update.effective_chat.id
+    if chat_id in _pending_agy_input:
+        _pending_agy_input.discard(chat_id)
+        await enqueue_and_reply(update, kind="agy_send", prompt=text)
+        return
     await enqueue_and_reply(update, kind="agent", prompt=text)
 
 
@@ -730,15 +850,19 @@ def run_bot() -> None:
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("shutdown", shutdown_command))
     app.add_handler(CommandHandler("abortshutdown", abort_shutdown_command))
+    app.add_handler(CommandHandler("cancelinput", cancel_input_command))
 
     app.add_handler(CallbackQueryHandler(callback_router))
 
     app.add_handler(MessageHandler(filters.Regex("^🤖 Antigravity$"), anti_menu_command))
     app.add_handler(MessageHandler(filters.Regex("^📊 Trạng thái Live$"), status_command))
-    app.add_handler(MessageHandler(filters.Regex("^🔄 Đánh thức Services$"), wake_command))
+    app.add_handler(MessageHandler(filters.Regex("^📸 Chụp màn hình$"), screen_command))
     app.add_handler(MessageHandler(filters.Regex("^⚙️ Tiến trình AI$"), progress_command))
     app.add_handler(MessageHandler(filters.Regex("^📋 Danh sách Task$"), tasks_command))
-    app.add_handler(MessageHandler(filters.Regex("^❓ Hướng dẫn$"), help_command))
+    app.add_handler(MessageHandler(filters.Regex("^💻 Hệ thống$"), system_menu_command))
+
+    # Chặn các nút bấm cũ từ bàn phím Locket trước đây để không bị đẩy nhầm vào AI
+    app.add_handler(MessageHandler(filters.Text(LEGACY_BUTTON_TEXTS), legacy_button_handler))
 
     app.add_handler(
         MessageHandler(
