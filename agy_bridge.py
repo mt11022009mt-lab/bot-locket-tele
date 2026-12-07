@@ -471,26 +471,69 @@ def get_today_token_usage_summary() -> str:
 
 
 def check_antigravity_quota(chat_id: int) -> str:
-    """Mở bảng Settings/Quota trong Antigravity IDE rồi chụp màn hình gửi về Telegram."""
+    """Mở menu Model -> View Usage trong Antigravity IDE rồi chụp bảng Usage gửi về Telegram."""
     focus_antigravity_window()
-    clicked = try_click_agy_uia_control(("quota", "model quota", "antigravity settings"))
-    if not clicked:
-        focus_and_send_keys_to_antigravity(
-            text_to_paste="Antigravity: Open Settings",
-            shortcut_keys="^+p",
-            press_enter=True,
-        )
-    time.sleep(1.5)
+
+    model_keywords = ("gemini", "claude", "orchestrator", "hydrogen", "neon", "carbon", "gpt")
+    opened_model = try_click_agy_uia_control(model_keywords)
+    opened_usage = False
+    if opened_model:
+        time.sleep(0.45)
+        opened_usage = try_click_agy_uia_control(("view usage", "usage"))
+
+    if not opened_usage:
+        # Fallback theo tọa độ thực tế của cửa sổ Antigravity:
+        # Nút chọn Model nằm dưới ô nhập chat (góc dưới trái panel chat),
+        # phía trên nó ~40px là mục 'View Usage >' mở bảng Usage sang phải.
+        ps_click = r"""
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+public class WinUsage {
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, IntPtr dwExtraInfo);
+}
+"@
+$proc = Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if ($proc) {
+    $r = New-Object RECT
+    [WinUsage]::GetWindowRect($proc.MainWindowHandle, [ref]$r) | Out-Null
+    $w = $r.Right - $r.Left
+    $modelX = [int]($r.Left + [Math]::Min(320, $w * 0.24))
+    $modelY = [int]($r.Bottom - 56)
+    [WinUsage]::SetCursorPos($modelX, $modelY) | Out-Null
+    Start-Sleep -Milliseconds 120
+    [WinUsage]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+    [WinUsage]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 450
+    $usageY = [int]($r.Bottom - 95)
+    [WinUsage]::SetCursorPos($modelX, $usageY) | Out-Null
+    Start-Sleep -Milliseconds 350
+    [WinUsage]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+    [WinUsage]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+}
+"""
+        _run_ps(ps_click, timeout=10)
+
+    time.sleep(0.7)
     usage_line = get_today_token_usage_summary()
     shot = capture_screen_to_file()
     try:
-        caption = "📊 Bảng Settings / Quota Antigravity"
+        caption = "📊 Bảng Usage / Quota Antigravity"
         if usage_line:
             caption = f"{caption}\n{usage_line}"
         send_photo_to_telegram(chat_id, shot, caption=caption)
     finally:
         shot.unlink(missing_ok=True)
-    return usage_line or "Đã mở bảng Quota Antigravity và gửi ảnh về Telegram."
+        # Đóng nhẹ popup menu sau khi chụp xong
+        _run_ps(
+            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')",
+            timeout=5,
+        )
+    return usage_line or "Đã mở bảng Usage Antigravity và gửi ảnh về Telegram."
 
 
 ONLUYEN_URL = "https://app.onluyen.vn/school/student/assignment"
