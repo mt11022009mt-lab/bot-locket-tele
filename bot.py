@@ -344,6 +344,7 @@ async def enqueue_and_reply(
     *,
     kind: str,
     prompt: str,
+    attachments: Optional[list[dict[str, str]]] = None,
 ) -> None:
     prompt = prompt.strip()
     if not prompt:
@@ -356,6 +357,7 @@ async def enqueue_and_reply(
         kind=kind,
         project="scratch",
         prompt=prompt,
+        attachments=attachments,
     )
     worker = STORE.get_worker_status()
     if worker["online"]:
@@ -363,8 +365,9 @@ async def enqueue_and_reply(
     else:
         note = "📥 Máy Windows đang Offline — đã xếp hàng, bật máy lên là tự làm ngay!"
 
+    attach_note = f"\n📎 Đính kèm: {len(attachments)} file" if attachments else ""
     sent = await update.message.reply_text(
-        f"📝 Đã tạo Task #{task['id']} [{kind}]\n"
+        f"📝 Đã tạo Task #{task['id']} [{kind}]{attach_note}\n"
         f"Yêu cầu: {prompt[:200]}\n"
         f"{note}"
     )
@@ -460,6 +463,65 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await enqueue_and_reply(update, kind="agent", prompt=text)
 
 
+def extract_attachment(message) -> Optional[dict[str, str]]:
+    if message.document:
+        doc = message.document
+        return {
+            "file_id": doc.file_id,
+            "file_name": doc.file_name or f"doc_{doc.file_unique_id}",
+        }
+    if message.photo:
+        ph = message.photo[-1]
+        return {
+            "file_id": ph.file_id,
+            "file_name": f"photo_{ph.file_unique_id}.jpg",
+        }
+    if message.video:
+        vid = message.video
+        return {
+            "file_id": vid.file_id,
+            "file_name": vid.file_name or f"video_{vid.file_unique_id}.mp4",
+        }
+    if message.audio:
+        aud = message.audio
+        return {
+            "file_id": aud.file_id,
+            "file_name": aud.file_name or f"audio_{aud.file_unique_id}.mp3",
+        }
+    if message.voice:
+        v = message.voice
+        return {
+            "file_id": v.file_id,
+            "file_name": f"voice_{v.file_unique_id}.ogg",
+        }
+    return None
+
+
+async def file_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+
+    attachment = extract_attachment(update.message)
+    if not attachment:
+        return
+
+    caption = (update.message.caption or "").strip()
+    if caption:
+        await enqueue_and_reply(
+            update,
+            kind="agent",
+            prompt=caption,
+            attachments=[attachment],
+        )
+    else:
+        await enqueue_and_reply(
+            update,
+            kind="download",
+            prompt=f"Tải file {attachment['file_name']} về máy",
+            attachments=[attachment],
+        )
+
+
 async def post_init_callback(app: Application) -> None:
     global _main_loop, _bot_app
     _main_loop = asyncio.get_running_loop()
@@ -508,6 +570,12 @@ def run_bot() -> None:
     app.add_handler(MessageHandler(filters.Regex("^📋 Danh sách Task$"), tasks_command))
     app.add_handler(MessageHandler(filters.Regex("^❓ Hướng dẫn$"), help_command))
 
+    app.add_handler(
+        MessageHandler(
+            filters.Document.ALL | filters.PHOTO | filters.VIDEO | filters.AUDIO | filters.VOICE,
+            file_message_handler,
+        )
+    )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, free_text_handler))
     app.add_error_handler(global_error_handler)
 

@@ -19,6 +19,7 @@ from config import (
     RENDER_URL,
     SHELL_TIMEOUT_SECONDS,
     WORKER_POLL_INTERVAL,
+    get_bot_token,
     get_bridge_secret,
 )
 
@@ -143,10 +144,56 @@ def run_shell_task(prompt: str, cwd: Path) -> tuple[str, str, str]:
         return "failed", "", str(exc)
 
 
+def download_telegram_attachments(
+    task_id: str,
+    attachments: list[dict],
+    workspace_dir: Path,
+) -> list[Path]:
+    if not attachments:
+        return []
+    token = get_bot_token()
+    if not token:
+        raise RuntimeError("Thiếu TELEGRAM_BOT_TOKEN trên máy Windows để tải file từ Telegram.")
+
+    upload_dir = workspace_dir / "_tele_uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    saved_paths: list[Path] = []
+
+    with httpx.Client(timeout=60.0) as tg_client:
+        for idx, att in enumerate(attachments):
+            file_id = att.get("file_id")
+            raw_name = str(att.get("file_name") or f"file_{idx}")
+            safe_name = Path(raw_name).name.replace("..", "_")
+            if not file_id:
+                continue
+            meta = tg_client.get(
+                f"https://api.telegram.org/bot{token}/getFile",
+                params={"file_id": file_id},
+            )
+            meta.raise_for_status()
+            payload = meta.json()
+            if not payload.get("ok"):
+                raise RuntimeError(f"Telegram getFile lỗi: {payload}")
+            tg_path = payload["result"]["file_path"]
+
+            dest = upload_dir / f"{task_id}_{safe_name}"
+            with tg_client.stream(
+                "GET", f"https://api.telegram.org/file/bot{token}/{tg_path}"
+            ) as stream_resp:
+                stream_resp.raise_for_status()
+                with open(dest, "wb") as f:
+                    for chunk in stream_resp.iter_bytes():
+                        f.write(chunk)
+            saved_paths.append(dest)
+
+    return saved_paths
+
+
 def run_agent_task(
     prompt: str,
     cwd: Path,
     on_progress: Optional[Callable[[str], None]] = None,
+    attachment_paths: Optional[list[Path]] = None,
 ) -> tuple[str, str, str]:
     codex_bin = find_codex_executable()
     if not codex_bin:
@@ -156,12 +203,21 @@ def run_agent_task(
             "Không tìm thấy codex CLI trên máy Windows. Hãy kiểm tra cài đặt `codex`.",
         )
 
+    attach_section = ""
+    image_args: list[str] = []
+    if attachment_paths:
+        paths_str = "\n".join(f"- {p}" for p in attachment_paths)
+        attach_section = f"\n\nCác file người dùng gửi từ Telegram đã được tải sẵn về máy tại:\n{paths_str}"
+        for p in attachment_paths:
+            if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                image_args.extend(["-i", str(p)])
+
     full_prompt = (
         "Bạn là Antigravity Remote Worker đang thực thi yêu cầu từ Telegram cho chủ sở hữu.\n"
         f"Thư mục gốc chứa các dự án: {cwd}\n"
         "Hãy tự tìm đúng thư mục dự án liên quan trong workspace, thực hiện đúng yêu cầu, "
         "chạy test/kiểm tra nếu phù hợp, và tóm tắt ngắn gọn kết quả bằng tiếng Việt.\n\n"
-        f"Yêu cầu:\n{prompt}"
+        f"Yêu cầu:\n{prompt}{attach_section}"
     )
 
     with tempfile.NamedTemporaryFile(
@@ -178,6 +234,7 @@ def run_agent_task(
             str(cwd),
             "--skip-git-repo-check",
             "--dangerously-bypass-approvals-and-sandbox",
+            *image_args,
             "-o",
             str(out_path),
             full_prompt,
@@ -239,12 +296,29 @@ def execute_task(
     cwd = resolve_workspace_path()
     kind = task.get("kind", "agent")
     prompt = task.get("prompt", "")
+    attachments = task.get("attachments") or []
     logger.info("Bắt đầu task #%s [%s] tại %s", task["id"], kind, cwd)
+
+    saved_paths: list[Path] = []
+    if attachments:
+        if on_progress:
+            on_progress(f"📥 Đang tải {len(attachments)} file từ Telegram...")
+        try:
+            saved_paths = download_telegram_attachments(task["id"], attachments, cwd)
+        except Exception as exc:
+            return "failed", "", f"Lỗi tải file từ Telegram: {exc}"
+
+    if kind == "download":
+        listed = "\n".join(f"- {p}" for p in saved_paths)
+        return "done", f"📥 Đã tải file về máy:\n{listed}", ""
+
     if kind == "shell":
         if on_progress:
             on_progress(f"🔧 Đang chạy lệnh: {prompt[:80]}")
         return run_shell_task(prompt, cwd)
-    return run_agent_task(prompt, cwd, on_progress=on_progress)
+    return run_agent_task(
+        prompt, cwd, on_progress=on_progress, attachment_paths=saved_paths
+    )
 
 
 def main() -> None:

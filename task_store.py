@@ -64,6 +64,7 @@ class TaskStore:
         kind: str,
         project: str,
         prompt: str,
+        attachments: Optional[list[dict[str, str]]] = None,
     ) -> dict[str, Any]:
         with self._lock:
             task_id = uuid.uuid4().hex[:6]
@@ -71,9 +72,10 @@ class TaskStore:
                 "id": task_id,
                 "chat_id": chat_id,
                 "user_id": user_id,
-                "kind": kind,  # "agent" | "shell"
+                "kind": kind,  # "agent" | "shell" | "download"
                 "project": project,
                 "prompt": prompt,
+                "attachments": attachments or [],
                 "status": "pending",
                 "created_at": time.time(),
                 "started_at": None,

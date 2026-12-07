@@ -147,6 +147,23 @@ class TestConfigAndStatus(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_extract_attachment_document_and_photo(self):
+        msg_doc = MagicMock()
+        msg_doc.document.file_id = "doc123"
+        msg_doc.document.file_name = "session.json"
+        msg_doc.photo = []
+        att_doc = bot.extract_attachment(msg_doc)
+        self.assertEqual(att_doc, {"file_id": "doc123", "file_name": "session.json"})
+
+        msg_photo = MagicMock()
+        msg_photo.document = None
+        ph = MagicMock()
+        ph.file_id = "ph999"
+        ph.file_unique_id = "u999"
+        msg_photo.photo = [ph]
+        att_ph = bot.extract_attachment(msg_photo)
+        self.assertEqual(att_ph, {"file_id": "ph999", "file_name": "photo_u999.jpg"})
+
 
 class TestBotSecurityAndHelpers(unittest.TestCase):
     def test_authorization_requires_non_empty_allowed_ids(self):
@@ -183,6 +200,23 @@ class TestBotSecurityAndHelpers(unittest.TestCase):
                 self.assertEqual(recent[0]["prompt"], "shutdown /s /t 15")
 
         asyncio.run(_run())
+
+    def test_extract_attachment_document_and_photo(self):
+        msg_doc = MagicMock()
+        msg_doc.document.file_id = "doc123"
+        msg_doc.document.file_name = "session.json"
+        msg_doc.photo = []
+        att_doc = bot.extract_attachment(msg_doc)
+        self.assertEqual(att_doc, {"file_id": "doc123", "file_name": "session.json"})
+
+        msg_photo = MagicMock()
+        msg_photo.document = None
+        ph = MagicMock()
+        ph.file_id = "ph999"
+        ph.file_unique_id = "u999"
+        msg_photo.photo = [ph]
+        att_ph = bot.extract_attachment(msg_photo)
+        self.assertEqual(att_ph, {"file_id": "ph999", "file_name": "photo_u999.jpg"})
 
 
 class TestWorkerHelpers(unittest.TestCase):
