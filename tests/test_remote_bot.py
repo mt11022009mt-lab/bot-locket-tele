@@ -14,7 +14,7 @@ if str(ROOT_DIR) not in sys.path:
 import bot  # noqa: E402
 from agy_bridge import (  # noqa: E402
     TranscriptWatcher,
-    extract_mentioned_files,
+    find_newly_modified_scratch_files,
     list_recent_conversations,
 )
 from bridge_server import start_bridge_server  # noqa: E402
@@ -297,13 +297,21 @@ class TestWorkerHelpers(unittest.TestCase):
             replies = watcher.poll_new_replies()
             self.assertEqual(replies, [("conv-123", "new reply!")])
 
-    def test_extract_mentioned_files_finds_real_file(self):
+    def test_find_newly_modified_scratch_files_filters_by_time_and_ext(self):
+        import time as _time
         with tempfile.TemporaryDirectory() as tmp:
-            fp = Path(tmp) / "report.txt"
-            fp.write_text("hello", encoding="utf-8")
-            uri = fp.as_uri()
-            found = extract_mentioned_files(f"Đã tạo [report.txt]({uri}) xong!")
-            self.assertEqual([p.resolve() for p in found], [fp.resolve()])
+            old_f = Path(tmp) / "old.txt"
+            old_f.write_text("old", encoding="utf-8")
+            since = _time.time() + 0.05
+            _time.sleep(0.1)
+            new_f = Path(tmp) / "new.txt"
+            new_f.write_text("new", encoding="utf-8")
+            exe_f = Path(tmp) / "app.exe"
+            exe_f.write_bytes(b"MZ")
+
+            with patch("agy_bridge.DEFAULT_SCRATCH_ROOT", tmp):
+                found = find_newly_modified_scratch_files(since_ts=since, limit=5)
+                self.assertEqual([p.resolve() for p in found], [new_f.resolve()])
 
 
 if __name__ == "__main__":

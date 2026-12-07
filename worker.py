@@ -16,7 +16,6 @@ from agy_bridge import (
     TranscriptWatcher,
     capture_screen_to_file,
     create_new_antigravity_chat,
-    extract_mentioned_files,
     is_agy_sync_enabled,
     list_recent_conversations,
     list_recent_scratch_files,
@@ -322,7 +321,7 @@ def run_agent_task(
             if chat_id:
                 to_send: list[Path] = []
                 seen_p: set[str] = set()
-                for p in changed_files + extract_mentioned_files(final_msg):
+                for p in changed_files:
                     k = str(p).lower()
                     if k not in seen_p and p.exists() and p.is_file():
                         seen_p.add(k)

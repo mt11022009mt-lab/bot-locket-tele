@@ -382,51 +382,51 @@ class TranscriptWatcher:
             # Vẫn cập nhật offset để khi bật lại không bắn tin cũ
             self.poll_new_replies()
             return
+        prev_time = getattr(self, "_last_reply_check", time.time())
         replies = self.poll_new_replies()
+        self._last_reply_check = time.time()
         if not replies:
             return
         user_ids = get_allowed_user_ids()
+        recent_files = find_newly_modified_scratch_files(since_ts=prev_time - 2.0, limit=3)
         for conv_id, content in replies:
             msg = f"🤖 Antigravity ({conv_id}) trả lời:\n\n{content}"
-            attached_files = extract_mentioned_files(content)
             for uid in user_ids:
                 try:
                     send_text_to_telegram(uid, msg)
-                    for fp in attached_files[:5]:
+                    for fp in recent_files:
                         send_document_to_telegram(
-                            uid, fp, caption=f"📎 File từ Antigravity ({conv_id}): {fp.name}"
+                            uid, fp, caption=f"📎 File vừa tạo/sửa: {fp.name}"
                         )
                 except Exception:
                     pass
 
 
 _IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "_tele_uploads"}
-_IGNORED_EXTS = {".pyc", ".log", ".tmp"}
+_IGNORED_EXTS = {".pyc", ".log", ".tmp", ".exe", ".dll", ".asar", ".bin"}
 
 
-def extract_mentioned_files(content: str) -> list[Path]:
-    """Tìm các file thực tế (trong scratch/brain) được Antigravity nhắc tới trong câu trả lời."""
-    found: list[Path] = []
-    seen: set[str] = set()
+def find_newly_modified_scratch_files(since_ts: float, limit: int = 3) -> list[Path]:
+    """Chỉ lấy các file thực sự vừa được tạo/sửa trong scratch kể từ `since_ts`."""
+    root = Path(DEFAULT_SCRATCH_ROOT)
+    if not root.exists():
+        return []
 
-    # 1. Markdown links dạng file:///C:/...
-    for match in re.findall(r"file:///([^\s\)\]#\"']+)", content):
-        decoded = unquote(match).replace("/", "\\")
-        p = Path(decoded)
-        key = str(p).lower()
-        if key not in seen and p.exists() and p.is_file() and p.suffix.lower() not in _IGNORED_EXTS:
-            seen.add(key)
-            found.append(p)
+    candidates: list[tuple[float, Path]] = []
+    for p in root.rglob("*"):
+        if any(part in _IGNORED_DIRS for part in p.parts):
+            continue
+        if not p.is_file() or p.suffix.lower() in _IGNORED_EXTS:
+            continue
+        try:
+            st = p.stat()
+            if st.st_mtime >= since_ts and 0 < st.st_size <= 49 * 1024 * 1024:
+                candidates.append((st.st_mtime, p))
+        except Exception:
+            continue
 
-    # 2. Đường dẫn Windows trực tiếp C:\...
-    for match in re.findall(r"([A-Za-z]:\\[^\s\)\]\*\"'<>|]+\.[A-Za-z0-9]{1,8})", content):
-        p = Path(match.rstrip(".,;:"))
-        key = str(p).lower()
-        if key not in seen and p.exists() and p.is_file() and p.suffix.lower() not in _IGNORED_EXTS:
-            seen.add(key)
-            found.append(p)
-
-    return found
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return [p for _, p in candidates[:limit]]
 
 
 def list_recent_scratch_files(limit: int = 8) -> list[dict[str, str]]:
