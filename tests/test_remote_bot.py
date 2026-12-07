@@ -399,5 +399,53 @@ class TestNoBlackWindow(unittest.TestCase):
             self.assertIn("CREATE_NO_WINDOW", self.BRIDGE_SRC)
 
 
+@unittest.skipIf(agy_bridge is None, "agy_bridge import lỗi")
+class TestSecurityHardening(unittest.TestCase):
+    def test_getfile_blocks_traversal_and_sensitive_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            safe = root / "notes.txt"
+            env_f = root / ".env"
+            key_f = root / "priv.key"
+            chrome_cookie = root / ".chrome_debug" / "Default" / "Cookies"
+            outside = root.parent / "outside.txt"
+
+            self.assertTrue(agy_bridge.is_safe_getfile_path(safe, root))
+            self.assertFalse(agy_bridge.is_safe_getfile_path(env_f, root))
+            self.assertFalse(agy_bridge.is_safe_getfile_path(key_f, root))
+            self.assertFalse(agy_bridge.is_safe_getfile_path(chrome_cookie, root))
+            self.assertFalse(agy_bridge.is_safe_getfile_path(outside, root))
+
+    def test_clipboard_paste_uses_base64_not_raw_interpolation(self):
+        payload = "'; Remove-Item -Recurse C:\\; '"
+        with mock.patch.object(agy_bridge, "_run_ps", return_value=(0, "", "")) as m:
+            agy_bridge.focus_and_send_keys_to_antigravity(text_to_paste=payload, press_enter=True)
+        ps_script = m.call_args.args[0]
+        self.assertNotIn("Remove-Item", ps_script)
+        self.assertIn("FromBase64String", ps_script)
+
+    def test_bridge_server_rejects_empty_webhook_secret_and_adds_headers(self):
+        bridge_server = _try_import("bridge_server")
+        task_store = _try_import("task_store")
+        httpx_mod = _try_import("httpx")
+        if not (bridge_server and task_store and httpx_mod):
+            self.skipTest("Thiếu dependency bridge_server/task_store/httpx")
+        store = task_store.TaskStore()
+        srv = bridge_server.start_bridge_server(
+            port=0, store=store, bridge_secret="s", webhook_secret=""
+        )
+        port = srv.server_address[1]
+        try:
+            with httpx_mod.Client(timeout=5.0) as c:
+                r_health = c.get(f"http://127.0.0.1:{port}/health")
+                self.assertEqual(r_health.headers.get("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(r_health.headers.get("Cache-Control"), "no-store")
+                r_wh = c.post(f"http://127.0.0.1:{port}/telegram-webhook", json={"update_id": 1})
+                self.assertEqual(r_wh.status_code, 401)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

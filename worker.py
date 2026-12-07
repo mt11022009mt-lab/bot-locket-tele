@@ -15,6 +15,7 @@ from agy_bridge import (
     check_antigravity_quota,
     create_new_antigravity_chat,
     is_agy_sync_enabled,
+    is_safe_getfile_path,
     list_recent_conversations,
     list_recent_scratch_files,
     send_document_to_telegram,
@@ -53,6 +54,9 @@ logging.basicConfig(
     level=logging.INFO,
     handlers=_worker_handlers,
 )
+# Chặn httpx/httpcore ghi URL chứa Bot Token vào worker.log
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("AntigravityWorker")
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -240,6 +244,12 @@ def execute_task(
         target = Path(raw_p)
         if not target.is_absolute():
             target = cwd / target
+        if not is_safe_getfile_path(target, cwd):
+            return (
+                "failed",
+                "",
+                "⛔ Từ chối gửi file: đường dẫn nằm ngoài workspace hoặc thuộc file nhạy cảm (.env / Cookies / key).",
+            )
         try:
             send_document_to_telegram(
                 task["chat_id"],

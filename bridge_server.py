@@ -26,6 +26,8 @@ def make_handler(
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 
@@ -35,10 +37,12 @@ def make_handler(
             provided = self.headers.get("X-Bridge-Secret", "").strip()
             return bool(provided) and hmac.compare_digest(provided, bridge_secret)
 
-        def _read_json(self) -> dict:
+        def _read_json(self, max_bytes: int = 2 * 1024 * 1024) -> dict:
             length = int(self.headers.get("Content-Length", "0") or 0)
             if length <= 0:
                 return {}
+            if length > max_bytes:
+                raise ValueError("Payload too large")
             raw = self.rfile.read(length)
             return json.loads(raw.decode("utf-8"))
 
@@ -72,13 +76,18 @@ def make_handler(
 
         def do_POST(self):
             if self.path == "/telegram-webhook":
-                if webhook_secret:
-                    tg_sec = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "").strip()
-                    if not tg_sec or not hmac.compare_digest(tg_sec, webhook_secret):
-                        self._send_json(401, {"error": "Invalid webhook secret"})
-                        return
+                if not webhook_secret:
+                    self._send_json(401, {"error": "Webhook secret not configured"})
+                    return
+                tg_sec = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "").strip()
+                if not tg_sec or not hmac.compare_digest(tg_sec, webhook_secret):
+                    self._send_json(401, {"error": "Invalid webhook secret"})
+                    return
                 try:
                     data = self._read_json()
+                except ValueError:
+                    self._send_json(413, {"error": "Payload too large"})
+                    return
                 except Exception:
                     self._send_json(400, {"error": "Invalid JSON"})
                     return

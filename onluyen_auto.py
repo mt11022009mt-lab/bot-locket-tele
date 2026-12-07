@@ -90,6 +90,7 @@ def ensure_chrome_cdp() -> None:
         [
             str(chrome_exe),
             "--remote-debugging-port=9222",
+            "--remote-debugging-address=127.0.0.1",
             f"--user-data-dir={CHROME_DEBUG_DIR}",
             "--no-first-run",
             ONLUYEN_URL,

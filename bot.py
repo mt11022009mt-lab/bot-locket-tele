@@ -53,6 +53,9 @@ logging.basicConfig(
     level=logging.INFO,
     handlers=log_handlers,
 )
+# Chặn httpx/httpcore ghi URL chứa Bot Token vào log
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("AntigravityBot")
 
 TELEGRAM_BOT_TOKEN = get_bot_token()

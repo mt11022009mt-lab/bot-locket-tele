@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import subprocess
@@ -341,16 +342,20 @@ def focus_and_send_keys_to_antigravity(
 ) -> None:
     """
     Focus cửa sổ Antigravity đang mở trên Windows desktop và gửi phím tắt / dán text.
-    PowerShell chạy ẩn với CREATE_NO_WINDOW nên không còn hiện cửa sổ đen.
+    Text được mã hóa Base64 UTF-8 trước khi giải mã trong PowerShell để chống Command Injection.
     """
     set_clip = ""
     if text_to_paste is not None:
-        encoded = text_to_paste.replace("'", "''")
-        set_clip = f"Set-Clipboard -Value '{encoded}'\n"
+        b64 = base64.b64encode(text_to_paste.encode("utf-8")).decode("ascii")
+        set_clip = (
+            f"$clipText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}'))\n"
+            "Set-Clipboard -Value $clipText\n"
+        )
 
     key_block = ""
     if shortcut_keys:
-        key_block += f"[System.Windows.Forms.SendKeys]::SendWait('{shortcut_keys}')\nStart-Sleep -Milliseconds 350\n"
+        safe_keys = shortcut_keys.replace("'", "")
+        key_block += f"[System.Windows.Forms.SendKeys]::SendWait('{safe_keys}')\nStart-Sleep -Milliseconds 350\n"
     if text_to_paste is not None:
         key_block += "[System.Windows.Forms.SendKeys]::SendWait('^v')\nStart-Sleep -Milliseconds 250\n"
     if press_enter:
@@ -622,6 +627,31 @@ def send_text_to_telegram(chat_id: int, text: str) -> None:
                 f"https://api.telegram.org/bot{token}/sendMessage",
                 json={"chat_id": str(chat_id), "text": ch},
             )
+
+
+_SENSITIVE_NAMES = {".env", "cookies", "login data", "local state"}
+_SENSITIVE_EXTS = {".pem", ".key", ".p12", ".pfx"}
+_BLOCKED_GETFILE_DIRS = {".chrome_debug", ".git"}
+
+
+def is_safe_getfile_path(target: Path, workspace_root: Path) -> bool:
+    """Chặn path traversal ra ngoài workspace và chặn tải file bí mật (.env, Cookies, key)."""
+    try:
+        resolved = target.resolve()
+        root_resolved = workspace_root.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            return False
+    except Exception:
+        return False
+
+    name_lower = resolved.name.lower()
+    if name_lower in _SENSITIVE_NAMES or name_lower.startswith(".env.") or "locket_session" in name_lower:
+        return False
+    if resolved.suffix.lower() in _SENSITIVE_EXTS:
+        return False
+    if any(part.lower() in _BLOCKED_GETFILE_DIRS for part in resolved.parts):
+        return False
+    return True
 
 
 def send_document_to_telegram(chat_id: int, file_path: Path, caption: str = "") -> None:
