@@ -25,6 +25,11 @@ try:  # Pillow là tuỳ chọn: có thì chụp màn hình không cần mở b�
 except Exception:
     ImageGrab = None
 
+try:  # Windows UI Automation (chỉ có trên Windows Worker, Render Linux sẽ bỏ qua)
+    import uiautomation as auto
+except Exception:
+    auto = None
+
 
 def _clean_user_text(raw: str) -> str:
     text = raw.replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "").strip()
@@ -206,6 +211,71 @@ def focus_antigravity_window() -> None:
     time.sleep(0.4)
 
 
+def _find_agy_uia_window():
+    if auto is None:
+        return None
+    try:
+        root = auto.GetRootControl()
+        for win in root.GetChildren():
+            name = (win.Name or "").lower()
+            if "antigravity" in name:
+                return win
+    except Exception:
+        pass
+    return None
+
+
+def try_click_agy_uia_control(keywords: tuple[str, ...]) -> bool:
+    """Dùng Windows UI Automation tìm và click đúng nút trên cửa sổ Antigravity."""
+    win = _find_agy_uia_window()
+    if win is None or auto is None:
+        return False
+    lowered = tuple(k.lower() for k in keywords)
+    try:
+        win.SetFocus()
+        queue = [(win, 0)]
+        visited = 0
+        while queue and visited < 600:
+            ctrl, depth = queue.pop(0)
+            visited += 1
+            cname = (ctrl.Name or "").strip().lower()
+            if cname and any(k in cname for k in lowered):
+                if ctrl.ControlTypeName in ("ButtonControl", "MenuItemControl", "TabItemControl"):
+                    ctrl.Click(simulateMove=False)
+                    return True
+            if depth < 8:
+                for ch in ctrl.GetChildren():
+                    queue.append((ch, depth + 1))
+    except Exception:
+        pass
+    return False
+
+
+def try_focus_agy_chat_input() -> bool:
+    """Tìm và focus đúng ô nhập chat trong cửa sổ Antigravity qua UI Automation."""
+    win = _find_agy_uia_window()
+    if win is None or auto is None:
+        return False
+    hints = ("ask", "chat", "message", "type", "prompt", "nhập")
+    try:
+        queue = [(win, 0)]
+        visited = 0
+        while queue and visited < 600:
+            ctrl, depth = queue.pop(0)
+            visited += 1
+            ctype = ctrl.ControlTypeName
+            cname = (ctrl.Name or "").strip().lower()
+            if ctype in ("EditControl", "DocumentControl") and any(h in cname for h in hints):
+                ctrl.Click(simulateMove=False)
+                return True
+            if depth < 8:
+                for ch in ctrl.GetChildren():
+                    queue.append((ch, depth + 1))
+    except Exception:
+        pass
+    return False
+
+
 def capture_screen_to_file() -> Path:
     """Chụp toàn màn hình ra file PNG mà KHÔNG mở bất kỳ cửa sổ console nào.
 
@@ -324,6 +394,8 @@ def send_prompt_to_antigravity(
             f"{prompt}\n\n"
             f"📎 File đính kèm từ Telegram đã được tải sẵn tại:\n{listed}"
         )
+    focus_antigravity_window()
+    try_focus_agy_chat_input()
     focus_and_send_keys_to_antigravity(
         text_to_paste=full_text,
         press_enter=True,
@@ -345,8 +417,11 @@ def send_prompt_to_antigravity(
 
 
 def create_new_antigravity_chat(chat_id: int) -> str:
-    # Ctrl+Shift+L tạo phiên chat mới trong Antigravity Agent panel
-    focus_and_send_keys_to_antigravity(shortcut_keys="^+l")
+    # Ưu tiên click đúng nút New Chat / New Conversation bằng UI Automation, fallback Ctrl+Shift+L
+    focus_antigravity_window()
+    clicked = try_click_agy_uia_control(("new conversation", "new chat", "start new"))
+    if not clicked:
+        focus_and_send_keys_to_antigravity(shortcut_keys="^+l")
     time.sleep(1.0)
     # Chuyển sang chế độ tự nhận: theo dõi chính phiên mới vừa tạo
     set_follow_auto()
@@ -397,11 +472,14 @@ def get_today_token_usage_summary() -> str:
 
 def check_antigravity_quota(chat_id: int) -> str:
     """Mở bảng Settings/Quota trong Antigravity IDE rồi chụp màn hình gửi về Telegram."""
-    focus_and_send_keys_to_antigravity(
-        text_to_paste="Antigravity: Open Settings",
-        shortcut_keys="^+p",
-        press_enter=True,
-    )
+    focus_antigravity_window()
+    clicked = try_click_agy_uia_control(("quota", "model quota", "antigravity settings"))
+    if not clicked:
+        focus_and_send_keys_to_antigravity(
+            text_to_paste="Antigravity: Open Settings",
+            shortcut_keys="^+p",
+            press_enter=True,
+        )
     time.sleep(1.5)
     usage_line = get_today_token_usage_summary()
     shot = capture_screen_to_file()
