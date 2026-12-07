@@ -301,6 +301,16 @@ class TestWorkerRouting(unittest.TestCase):
         self.assertEqual(o3, "solved ok")
         ms.assert_called_once()
 
+    def test_onluyen_zero_unanswered_modal_guard(self):
+        onluyen_auto = _try_import("onluyen_auto")
+        if onluyen_auto is None:
+            self.skipTest("onluyen_auto import lỗi")
+        self.assertTrue(onluyen_auto.is_zero_unanswered_modal("Bạn còn 0 câu chưa làm. Chắc chắn nộp bài?"))
+        self.assertTrue(onluyen_auto.is_zero_unanswered_modal("Số câu chưa làm: 0"))
+        self.assertFalse(onluyen_auto.is_zero_unanswered_modal("Bạn còn 3 câu chưa làm. Chắc chắn nộp bài?"))
+        self.assertFalse(onluyen_auto.is_zero_unanswered_modal("Bạn còn 10 câu chưa làm."))
+        self.assertFalse(onluyen_auto.is_zero_unanswered_modal("Bạn có chắc chắn muốn nộp bài không?"))
+
 
 # -------------------------------------------------------------
 # bot: bỏ Codex & nút Tiến trình AI, có nút Theo dõi phiên này

@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -216,6 +217,41 @@ def check_onluyen_via_cdp(chat_id: int) -> str:
             shot.unlink(missing_ok=True)
 
 
+def is_zero_unanswered_modal(modal_text: str) -> bool:
+    """Chỉ trả về True khi popup xác nhận ghi rõ còn 0 câu chưa làm."""
+    if not modal_text:
+        return False
+    norm = re.sub(r"\s+", " ", modal_text.lower()).strip()
+    if re.search(r"(?:còn\s*)?\b0\s*câu\s*chưa\s*làm\b", norm):
+        return True
+    if re.search(r"chưa\s*làm\s*[:\-]?\s*0\b", norm):
+        return True
+    return False
+
+
+def _read_page_progress_state(page: Any) -> dict[str, Any]:
+    js = r"""
+() => {
+  const btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
+  const finishBtn = btns.find(el => (el.innerText || '').trim() === 'Kết thúc' && el.offsetParent !== null);
+  const bodyText = document.body ? (document.body.innerText || '') : '';
+  const hasFinish = !!finishBtn;
+  // Đọc trạng thái trong widget Onluyen AI nếu có
+  const aiBox = Array.from(document.querySelectorAll('div')).find(
+    d => (d.innerText || '').includes('Onluyen AI') && (d.innerText || '').includes('Trạng thái:')
+  );
+  const aiText = aiBox ? (aiBox.innerText || '') : '';
+  const isAiRunning = /đang\s*(giải|chạy|điền|xử lý|tìm)/i.test(aiText);
+  const isAiDone = /hoàn\s*thành|đã\s*xong|xong\s*hết/i.test(aiText);
+  return { hasFinish, isAiRunning, isAiDone, aiText: aiText.slice(0, 200), hasBody: bodyText.length > 0 };
+}
+"""
+    try:
+        return page.evaluate(js) or {}
+    except Exception:
+        return {}
+
+
 def solve_onluyen_via_cdp(chat_id: int) -> str:
     from playwright.sync_api import sync_playwright
 
@@ -241,7 +277,7 @@ def solve_onluyen_via_cdp(chat_id: int) -> str:
 
         send_text_to_telegram(
             chat_id,
-            f"📚 Tìm thấy {len(items)} bài cần làm. Đang mở bài đầu tiên và chạy tool Onluyen AI...",
+            f"📚 Tìm thấy {len(items)} bài cần làm. Đang mở bài đầu tiên và bấm tool Onluyen AI...",
         )
 
         # Click nút Làm bài / Bắt đầu làm đầu tiên
@@ -272,6 +308,9 @@ def solve_onluyen_via_cdp(chat_id: int) -> str:
         )
         page.wait_for_timeout(3000)
 
+        initial_state = _read_page_progress_state(page)
+        had_finish_initially = bool(initial_state.get("hasFinish"))
+
         # Bấm nút 'Tự Động Điền Siêu Tốc' của Onluyen AI v2.4 MAX
         tool_clicked = page.evaluate(
             """() => {
@@ -281,21 +320,121 @@ def solve_onluyen_via_cdp(chat_id: int) -> str:
               return false;
             }"""
         )
+        if not tool_clicked:
+            shot = _take_page_screenshot(page, full_page=False)
+            try:
+                send_photo_to_telegram(
+                    chat_id,
+                    shot,
+                    caption=f"⚠️ Đã mở bài ({clicked_start}) nhưng chưa thấy nút 'Tự Động Điền Siêu Tốc'.",
+                )
+            finally:
+                shot.unlink(missing_ok=True)
+            return "Chưa thấy nút 'Tự Động Điền Siêu Tốc'."
 
-        page.wait_for_timeout(8000)
+        send_text_to_telegram(
+            chat_id,
+            "⚡ Đã bấm 'Tự Động Điền Siêu Tốc'! Đang đợi tool giải xong tới nút 'Kết thúc' (tối đa 12 phút)...",
+        )
+
+        # Theo dõi tối đa 12 phút (144 * 5s)
+        saw_running = False
+        ready_to_finish = False
+        for _ in range(144):
+            page.wait_for_timeout(5000)
+            st = _read_page_progress_state(page)
+            if st.get("isAiRunning"):
+                saw_running = True
+            has_finish = bool(st.get("hasFinish"))
+
+            # Chỉ coi là đã tới câu cuối khi:
+            # 1) Widget báo hoàn thành, HOẶC
+            # 2) Nút 'Kết thúc' mới xuất hiện (ban đầu chưa có), HOẶC
+            # 3) Đã thấy AI chạy xong (saw_running -> không còn isAiRunning) và có nút 'Kết thúc'
+            if has_finish and (
+                st.get("isAiDone")
+                or (not had_finish_initially)
+                or (saw_running and not st.get("isAiRunning"))
+            ):
+                ready_to_finish = True
+                break
+
+        if not ready_to_finish:
+            shot = _take_page_screenshot(page, full_page=False)
+            try:
+                send_photo_to_telegram(
+                    chat_id,
+                    shot,
+                    caption="⏰ Quá 12 phút chưa thấy hoàn tất/nút 'Kết thúc'. Sếp kiểm tra ảnh nhé!",
+                )
+            finally:
+                shot.unlink(missing_ok=True)
+            return "Quá thời gian chờ tool giải xong."
+
+        # Bấm nút 'Kết thúc'
+        clicked_finish = page.evaluate(
+            """() => {
+              const btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
+              const b = btns.find(el => (el.innerText || '').trim() === 'Kết thúc' && el.offsetParent !== null);
+              if (b) { b.click(); return true; }
+              return false;
+            }"""
+        )
+        page.wait_for_timeout(1500)
+
+        # Đọc nội dung popup xác nhận nộp bài
+        modal_text = page.evaluate(
+            """() => {
+              const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .modal, .ant-modal, .swal2-popup'));
+              const visible = dialogs.find(d => d.offsetParent !== null);
+              return visible ? (visible.innerText || '') : (document.body ? document.body.innerText.slice(-800) : '');
+            }"""
+        )
+
+        if not clicked_finish or not is_zero_unanswered_modal(modal_text):
+            shot = _take_page_screenshot(page, full_page=False)
+            try:
+                send_photo_to_telegram(
+                    chat_id,
+                    shot,
+                    caption=(
+                        "⚠️ Đã tới bước Kết thúc nhưng KHÔNG tự nộp vì chưa xác nhận đủ '0 câu chưa làm'! "
+                        "Sếp xem ảnh kiểm tra lại nhé."
+                    ),
+                )
+            finally:
+                shot.unlink(missing_ok=True)
+            return "Dừng trước khi nộp vì chưa xác nhận được 0 câu chưa làm."
+
+        # An toàn: 0 câu chưa làm -> bấm nút Nộp bài / Đồng ý / Xác nhận
+        submitted = page.evaluate(
+            """() => {
+              const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .modal, .ant-modal, .swal2-popup'));
+              const scope = dialogs.find(d => d.offsetParent !== null) || document;
+              const btns = Array.from(scope.querySelectorAll('button, a'));
+              const okLabels = ['Nộp bài', 'Đồng ý', 'Xác nhận', 'Có'];
+              for (const lbl of okLabels) {
+                const b = btns.find(el => (el.innerText || '').trim() === lbl || (el.innerText || '').trim().includes(lbl));
+                if (b && b.offsetParent !== null) { b.click(); return lbl; }
+              }
+              return '';
+            }"""
+        )
+        page.wait_for_timeout(2500)
+
         shot = _take_page_screenshot(page, full_page=False)
         try:
             cap = (
-                "⚡ Đã mở bài và bấm 'Tự Động Điền Siêu Tốc'! Chụp sau 8s:"
-                if tool_clicked
-                else f"⚠️ Đã mở bài ({clicked_start}) nhưng chưa thấy nút 'Tự Động Điền Siêu Tốc'."
+                f"✅ Đã kiểm tra 0 câu chưa làm và bấm '{submitted}' nộp bài xong!"
+                if submitted
+                else "⚠️ Đã thấy 0 câu chưa làm nhưng không tìm thấy nút bấm nộp bài trong popup."
             )
             send_photo_to_telegram(chat_id, shot, caption=cap)
         finally:
             shot.unlink(missing_ok=True)
 
         return (
-            "Đã bấm 'Tự Động Điền Siêu Tốc' và gửi ảnh về Telegram."
-            if tool_clicked
-            else "Đã mở bài nhưng chưa tìm thấy nút tool Onluyen AI."
+            f"Đã giải xong và bấm '{submitted}' nộp bài (0 câu chưa làm)."
+            if submitted
+            else "Đã thấy 0 câu chưa làm nhưng chưa bấm được nút nộp."
         )
