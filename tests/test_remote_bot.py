@@ -78,12 +78,15 @@ class TestBridgeServer(unittest.TestCase):
         store = TaskStore()
         notified = []
         progressed = []
+        tg_updates = []
         server = start_bridge_server(
             port=0,
             store=store,
             bridge_secret="super-secret",
             on_task_finished=lambda t: notified.append(t),
             on_task_progress=lambda t: progressed.append(t),
+            on_telegram_update=lambda u: tg_updates.append(u),
+            webhook_secret="wh-sec",
         )
         port = server.server_address[1]
         base = f"http://127.0.0.1:{port}"
@@ -127,6 +130,21 @@ class TestBridgeServer(unittest.TestCase):
                 self.assertEqual(r_rep.status_code, 200)
                 self.assertEqual(len(notified), 1)
                 self.assertEqual(notified[0]["output"], "hi")
+
+                r_wh_bad = client.post(
+                    f"{base}/telegram-webhook",
+                    headers={"X-Telegram-Bot-Api-Secret-Token": "bad"},
+                    json={"update_id": 1},
+                )
+                self.assertEqual(r_wh_bad.status_code, 401)
+
+                r_wh_ok = client.post(
+                    f"{base}/telegram-webhook",
+                    headers={"X-Telegram-Bot-Api-Secret-Token": "wh-sec"},
+                    json={"update_id": 2},
+                )
+                self.assertEqual(r_wh_ok.status_code, 200)
+                self.assertEqual(tg_updates, [{"update_id": 2}])
         finally:
             server.shutdown()
             server.server_close()

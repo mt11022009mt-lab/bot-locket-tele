@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import sys
 import time
 from typing import Optional
@@ -27,6 +28,7 @@ from bridge_server import start_bridge_server
 from config import (
     BASE_DIR,
     PORT,
+    RENDER_URL,
     get_allowed_user_ids,
     get_bot_token,
     get_bridge_secret,
@@ -1005,7 +1007,7 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
     logger.error("Unhandled exception:", exc_info=context.error)
 
 
-def run_bot() -> None:
+def build_application() -> Application:
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).post_init(post_init_callback).build()
 
     app.add_handler(CommandHandler("myid", myid_command))
@@ -1048,7 +1050,44 @@ def run_bot() -> None:
     )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, free_text_handler))
     app.add_error_handler(global_error_handler)
+    return app
 
+
+def on_telegram_update_from_thread(data: dict) -> None:
+    if _main_loop and _bot_app:
+        upd = Update.de_json(data, _bot_app.bot)
+        asyncio.run_coroutine_threadsafe(_bot_app.process_update(upd), _main_loop)
+
+
+async def run_webhook_mode(webhook_base: str) -> None:
+    app = build_application()
+    await app.initialize()
+    await app.start()
+    await post_init_callback(app)
+    webhook_url = f"{webhook_base.rstrip('/')}/telegram-webhook"
+    await app.bot.set_webhook(
+        url=webhook_url,
+        secret_token=BRIDGE_SECRET or None,
+        drop_pending_updates=False,
+    )
+    logger.info("Bot Telegram đang chạy chế độ WEBHOOK tại %s", webhook_url)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await app.stop()
+        await app.shutdown()
+
+
+def run_bot() -> None:
+    webhook_base = (os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if not webhook_base and os.getenv("RENDER"):
+        webhook_base = RENDER_URL
+
+    if webhook_base:
+        asyncio.run(run_webhook_mode(webhook_base))
+        return
+
+    app = build_application()
     logger.info("Bot Telegram đã sẵn sàng (Polling)...")
     app.run_polling(drop_pending_updates=False)
 
@@ -1064,6 +1103,8 @@ def main() -> None:
         bridge_secret=BRIDGE_SECRET,
         on_task_finished=on_task_finished_from_thread,
         on_task_progress=on_task_progress_from_thread,
+        on_telegram_update=on_telegram_update_from_thread,
+        webhook_secret=BRIDGE_SECRET,
     )
 
     if not TELEGRAM_BOT_TOKEN:

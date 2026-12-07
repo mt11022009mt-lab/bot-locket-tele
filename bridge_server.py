@@ -17,6 +17,8 @@ def make_handler(
     start_time: float,
     on_task_finished: Optional[Callable[[dict], None]] = None,
     on_task_progress: Optional[Callable[[dict], None]] = None,
+    on_telegram_update: Optional[Callable[[dict], None]] = None,
+    webhook_secret: str = "",
 ):
     class BridgeHandler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, payload: dict) -> None:
@@ -69,6 +71,25 @@ def make_handler(
             self._send_json(404, {"error": "Not found"})
 
         def do_POST(self):
+            if self.path == "/telegram-webhook":
+                if webhook_secret:
+                    tg_sec = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "").strip()
+                    if not tg_sec or not hmac.compare_digest(tg_sec, webhook_secret):
+                        self._send_json(401, {"error": "Invalid webhook secret"})
+                        return
+                try:
+                    data = self._read_json()
+                except Exception:
+                    self._send_json(400, {"error": "Invalid JSON"})
+                    return
+                if on_telegram_update:
+                    try:
+                        on_telegram_update(data)
+                    except Exception as exc:
+                        logger.error("Telegram update callback failed: %s", exc)
+                self._send_json(200, {"ok": True})
+                return
+
             if not self._is_authorized():
                 self._send_json(401, {"error": "Unauthorized"})
                 return
@@ -147,6 +168,8 @@ def start_bridge_server(
     bridge_secret: str,
     on_task_finished: Optional[Callable[[dict], None]] = None,
     on_task_progress: Optional[Callable[[dict], None]] = None,
+    on_telegram_update: Optional[Callable[[dict], None]] = None,
+    webhook_secret: str = "",
 ) -> ThreadingHTTPServer:
     start_time = time.time()
     handler_cls = make_handler(
@@ -155,6 +178,8 @@ def start_bridge_server(
         start_time=start_time,
         on_task_finished=on_task_finished,
         on_task_progress=on_task_progress,
+        on_telegram_update=on_telegram_update,
+        webhook_secret=webhook_secret,
     )
     server = ThreadingHTTPServer(("0.0.0.0", port), handler_cls)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
