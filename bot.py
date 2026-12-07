@@ -115,10 +115,11 @@ def build_system_menu_markup() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("📦 Git Status", callback_data="sys:git_status"),
             ],
             [
+                InlineKeyboardButton("🔔 Bật/Tắt Đồng bộ Anti", callback_data="sys:agy_sync"),
                 InlineKeyboardButton("📖 Hướng dẫn", callback_data="sys:help"),
-                InlineKeyboardButton("🟢 Hủy tắt máy", callback_data="sys:abort_shutdown"),
             ],
             [
+                InlineKeyboardButton("🟢 Hủy tắt máy", callback_data="sys:abort_shutdown"),
                 InlineKeyboardButton("🔴 Tắt máy tính...", callback_data="sys:shutdown_ask"),
             ],
         ]
@@ -302,6 +303,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "• Nhắn tin bất kỳ hoặc /do <yêu cầu> — Giao việc AI chạy ngầm (tiến trình live)\n"
         "• /agy <yêu cầu> — Bắn thẳng vào cửa sổ Antigravity đang mở + chụp ảnh\n"
         "• Nút 🤖 Antigravity (hoặc /anti) — Xem 5 lịch sử chat gần nhất & tạo phiên New\n"
+        "• /agysync [on|off] — Bật/tắt tự đẩy câu trả lời Antigravity về Telegram\n"
+        "• /getfile <đường_dẫn> — Tải file từ máy Windows về Telegram\n"
         "• /screen — Chụp ảnh màn hình máy Windows gửi về Telegram\n"
         "• /progress — Xem chi tiết tiến trình task đang chạy\n"
         "• /cmd <lệnh> — Chạy lệnh PowerShell trực tiếp (vd: /cmd git status)\n\n"
@@ -454,6 +457,16 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         await query.answer("Đã gửi lệnh hủy tắt máy!")
         await query.edit_message_text(f"🟢 Đã gửi lệnh hủy tắt máy (`shutdown /a`, Task #{task['id']}).")
+    elif data == "sys:agy_sync":
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="agy_sync",
+            project="scratch",
+            prompt="toggle",
+        )
+        await query.answer("Đang đổi trạng thái đồng bộ...")
+        await query.edit_message_text(f"🔔 Đã gửi lệnh Bật/Tắt đồng bộ câu trả lời Antigravity -> Telegram (Task #{task['id']})...")
     elif data == "sys:shutdown_ask":
         worker = STORE.get_worker_status()
         w_note = "🟢 Worker đang Online" if worker["online"] else "🔴 Worker đang Offline"
@@ -652,6 +665,26 @@ async def screen_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await enqueue_and_reply(update, kind="screen", prompt="Chụp màn hình máy Windows")
 
 
+async def agysync_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    arg = context.args[0].lower().strip() if context.args else "toggle"
+    if arg not in ("on", "off", "toggle"):
+        await update.message.reply_text("Cách dùng: /agysync [on|off]")
+        return
+    await enqueue_and_reply(update, kind="agy_sync", prompt=arg)
+
+
+async def getfile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    path_str = " ".join(context.args).strip() if context.args else ""
+    if not path_str:
+        await update.message.reply_text("Cách dùng: /getfile <đường_dẫn_file_trên_máy>\nVí dụ: /getfile zalo-link-guard/bot.log")
+        return
+    await enqueue_and_reply(update, kind="getfile", prompt=path_str)
+
+
 async def cmd_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
@@ -812,6 +845,8 @@ async def post_init_callback(app: Application) -> None:
     commands = [
         BotCommand("agy", "Bắn lệnh thẳng vào cửa sổ Antigravity (hoặc mở menu)"),
         BotCommand("anti", "Xem 5 lịch sử chat Antigravity & tạo phiên New"),
+        BotCommand("agysync", "Bật/tắt tự đẩy câu trả lời Antigravity về Telegram"),
+        BotCommand("getfile", "Tải file từ máy Windows về Telegram"),
         BotCommand("screen", "Chụp màn hình máy Windows gửi về Telegram"),
         BotCommand("status", "Check live Bot Zalo (TK2), Web BR-34 & Worker"),
         BotCommand("do", "Giao việc cho AI chạy ngầm"),
@@ -843,6 +878,8 @@ def run_bot() -> None:
     app.add_handler(CommandHandler("progress", progress_command))
     app.add_handler(CommandHandler("agy", agy_command))
     app.add_handler(CommandHandler("anti", anti_menu_command))
+    app.add_handler(CommandHandler("agysync", agysync_command))
+    app.add_handler(CommandHandler("getfile", getfile_command))
     app.add_handler(CommandHandler("screen", screen_command))
     app.add_handler(CommandHandler("do", do_command))
     app.add_handler(CommandHandler("cmd", cmd_command))

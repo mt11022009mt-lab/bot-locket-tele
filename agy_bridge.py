@@ -8,11 +8,12 @@ from typing import Any, Optional
 
 import httpx
 
-from config import get_bot_token
+from config import get_allowed_user_ids, get_bot_token
 
 ANTIGRAVITY_BRAIN_DIR = Path(
     r"C:\Users\Administrator\.gemini\antigravity\brain"
 )
+SYNC_STATE_FILE = Path(__file__).resolve().parent / "agy_sync_state.json"
 
 
 def _clean_user_text(raw: str) -> str:
@@ -221,3 +222,172 @@ def create_new_antigravity_chat(chat_id: int) -> str:
     except Exception:
         pass
     return "Đã gửi lệnh tạo phiên chat mới trên Antigravity."
+
+
+def send_text_to_telegram(chat_id: int, text: str) -> None:
+    token = get_bot_token()
+    if not token or not text.strip():
+        return
+    max_len = 3800
+    chunks: list[str] = []
+    remaining = text.strip()
+    while remaining:
+        if len(remaining) <= max_len:
+            chunks.append(remaining)
+            break
+        split_at = remaining.rfind("\n", 0, max_len)
+        if split_at <= 0:
+            split_at = max_len
+        chunks.append(remaining[:split_at])
+        remaining = remaining[split_at:].lstrip("\n")
+
+    with httpx.Client(timeout=20.0) as client:
+        for ch in chunks:
+            client.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": str(chat_id), "text": ch},
+            )
+
+
+def send_document_to_telegram(chat_id: int, file_path: Path, caption: str = "") -> None:
+    token = get_bot_token()
+    if not token:
+        raise RuntimeError("Thiếu TELEGRAM_BOT_TOKEN trên máy Windows.")
+    if not file_path.exists() or not file_path.is_file():
+        raise FileNotFoundError(f"Không tìm thấy file: {file_path}")
+    size_mb = file_path.stat().st_size / (1024 * 1024)
+    if size_mb > 49.0:
+        raise RuntimeError(f"File quá lớn ({size_mb:.1f} MB > 49 MB giới hạn Telegram).")
+
+    with httpx.Client(timeout=120.0) as client:
+        with open(file_path, "rb") as f:
+            resp = client.post(
+                f"https://api.telegram.org/bot{token}/sendDocument",
+                data={"chat_id": str(chat_id), "caption": caption[:1000]},
+                files={"document": (file_path.name, f)},
+            )
+            resp.raise_for_status()
+
+
+def is_agy_sync_enabled() -> bool:
+    if not SYNC_STATE_FILE.exists():
+        return True
+    try:
+        data = json.loads(SYNC_STATE_FILE.read_text(encoding="utf-8"))
+        return bool(data.get("enabled", True))
+    except Exception:
+        return True
+
+
+def set_agy_sync_enabled(enabled: bool) -> bool:
+    SYNC_STATE_FILE.write_text(
+        json.dumps({"enabled": bool(enabled)}, indent=2),
+        encoding="utf-8",
+    )
+    return bool(enabled)
+
+
+def _is_main_conversation(log_path: Path) -> bool:
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            for i, line in enumerate(f):
+                if i > 15:
+                    break
+                if '"USER_INPUT"' in line:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+class TranscriptWatcher:
+    """Theo dõi transcript.jsonl của Antigravity để đẩy câu trả lời mới về Telegram."""
+
+    def __init__(self, brain_dir: Path = ANTIGRAVITY_BRAIN_DIR):
+        self._brain_dir = brain_dir
+        self._offsets: dict[Path, int] = {}
+        self._main_cache: dict[Path, bool] = {}
+        self._initialized = False
+
+    def poll_new_replies(self) -> list[tuple[str, str]]:
+        if not self._brain_dir.exists():
+            return []
+
+        now = time.time()
+        candidates = sorted(
+            self._brain_dir.glob("*/.system_generated/logs/transcript.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:10]
+
+        if not self._initialized:
+            for p in candidates:
+                try:
+                    self._offsets[p] = p.stat().st_size
+                except Exception:
+                    pass
+            self._initialized = True
+            return []
+
+        replies: list[tuple[str, str]] = []
+        for p in candidates:
+            try:
+                st = p.stat()
+            except Exception:
+                continue
+            if now - st.st_mtime > 300:
+                continue
+
+            if p not in self._main_cache:
+                self._main_cache[p] = _is_main_conversation(p)
+            if not self._main_cache[p]:
+                continue
+
+            prev_offset = self._offsets.get(p, 0)
+            if st.st_size <= prev_offset:
+                continue
+
+            try:
+                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    f.seek(prev_offset)
+                    chunk = f.read()
+                    self._offsets[p] = f.tell()
+            except Exception:
+                continue
+
+            conv_id = p.parent.parent.parent.name[:8]
+            for raw_line in chunk.splitlines():
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    obj = json.loads(raw_line)
+                except Exception:
+                    continue
+                if (
+                    obj.get("source") == "MODEL"
+                    and obj.get("type") == "PLANNER_RESPONSE"
+                    and obj.get("status") == "DONE"
+                ):
+                    content = str(obj.get("content") or "").strip()
+                    if content:
+                        replies.append((conv_id, content))
+
+        return replies
+
+    def broadcast_new_replies(self) -> None:
+        if not is_agy_sync_enabled():
+            # Vẫn cập nhật offset để khi bật lại không bắn tin cũ
+            self.poll_new_replies()
+            return
+        replies = self.poll_new_replies()
+        if not replies:
+            return
+        user_ids = get_allowed_user_ids()
+        for conv_id, content in replies:
+            msg = f"🤖 Antigravity ({conv_id}) trả lời:\n\n{content}"
+            for uid in user_ids:
+                try:
+                    send_text_to_telegram(uid, msg)
+                except Exception:
+                    pass

@@ -13,11 +13,15 @@ from typing import Callable, Optional
 import httpx
 
 from agy_bridge import (
+    TranscriptWatcher,
     capture_screen_to_file,
     create_new_antigravity_chat,
+    is_agy_sync_enabled,
     list_recent_conversations,
+    send_document_to_telegram,
     send_photo_to_telegram,
     send_prompt_to_antigravity,
+    set_agy_sync_enabled,
 )
 from config import (
     AGENT_TIMEOUT_SECONDS,
@@ -340,6 +344,32 @@ def execute_task(
         except Exception as exc:
             return "failed", "", f"Lỗi tạo phiên mới Antigravity: {exc}"
 
+    if kind == "agy_sync":
+        arg = prompt.strip().lower()
+        if arg == "on":
+            state = set_agy_sync_enabled(True)
+        elif arg == "off":
+            state = set_agy_sync_enabled(False)
+        else:
+            state = set_agy_sync_enabled(not is_agy_sync_enabled())
+        label = "BẬT" if state else "TẮT"
+        return "done", f"🔔 Đồng bộ câu trả lời Antigravity -> Telegram: {label}", ""
+
+    if kind == "getfile":
+        raw_p = prompt.strip().strip('"').strip("'")
+        target = Path(raw_p)
+        if not target.is_absolute():
+            target = cwd / target
+        try:
+            send_document_to_telegram(
+                task["chat_id"],
+                target,
+                caption=f"📎 File từ máy Windows: {target.name}",
+            )
+            return "done", f"📤 Đã gửi file về Telegram: {target}", ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi gửi file: {exc}"
+
     if kind == "screen":
         try:
             shot = capture_screen_to_file()
@@ -372,10 +402,17 @@ def main() -> None:
 
     hostname = socket.gethostname()
     headers = {"X-Bridge-Secret": secret}
+    watcher = TranscriptWatcher()
+    watcher.poll_new_replies()
     logger.info("🚀 Windows Local Worker khởi động (host=%s, server=%s)", hostname, RENDER_URL)
 
     with httpx.Client(timeout=20.0, headers=headers) as client:
         while True:
+            try:
+                watcher.broadcast_new_replies()
+            except Exception as exc:
+                logger.debug("TranscriptWatcher lỗi nhẹ: %s", exc)
+
             try:
                 resp = client.post(
                     f"{RENDER_URL}/api/worker/poll",

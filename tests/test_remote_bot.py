@@ -12,7 +12,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import bot  # noqa: E402
-from agy_bridge import list_recent_conversations  # noqa: E402
+from agy_bridge import TranscriptWatcher, list_recent_conversations  # noqa: E402
 from bridge_server import start_bridge_server  # noqa: E402
 from config import LIVE_SERVICES  # noqa: E402
 from status_checker import check_single_service  # noqa: E402
@@ -249,6 +249,31 @@ class TestWorkerHelpers(unittest.TestCase):
             self.assertIn("short_id", c)
             self.assertIn("title", c)
             self.assertIn("messages", c)
+
+    def test_transcript_watcher_emits_only_new_model_replies(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp)
+            log_dir = brain / "conv-12345678" / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            log_file = log_dir / "transcript.jsonl"
+            log_file.write_text(
+                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hi"}) + "\n"
+                + json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "old reply"}) + "\n",
+                encoding="utf-8",
+            )
+
+            watcher = TranscriptWatcher(brain_dir=brain)
+            self.assertEqual(watcher.poll_new_replies(), [])
+
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": ""}) + "\n")
+                f.write(json.dumps({"source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "tool noise"}) + "\n")
+                f.write(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "new reply!"}) + "\n")
+
+            replies = watcher.poll_new_replies()
+            self.assertEqual(replies, [("conv-123", "new reply!")])
 
 
 if __name__ == "__main__":
