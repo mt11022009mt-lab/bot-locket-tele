@@ -456,16 +456,36 @@ if ($proc) {
     _run_ps(focus_ps, timeout=10)
     time.sleep(4.5)
 
-    shot = capture_screen_to_file()
-    try:
-        send_photo_to_telegram(
-            chat_id,
-            shot,
-            caption=f"📚 Bài tập Onluyen ({ONLUYEN_URL})",
-        )
-    finally:
-        shot.unlink(missing_ok=True)
-    return "Đã mở trang bài tập Onluyen trên Chrome và gửi ảnh về Telegram."
+    import hashlib
+
+    seen_hashes: set[str] = set()
+    sent_count = 0
+    for page_idx in range(4):
+        shot = capture_screen_to_file()
+        try:
+            digest = hashlib.sha256(shot.read_bytes()).hexdigest()
+            if digest in seen_hashes:
+                break
+            seen_hashes.add(digest)
+            sent_count += 1
+            cap = (
+                f"📚 Bài tập Onluyen ({ONLUYEN_URL})"
+                if page_idx == 0
+                else f"📚 Bài tập Onluyen (trang {page_idx + 1})"
+            )
+            send_photo_to_telegram(chat_id, shot, caption=cap)
+        finally:
+            shot.unlink(missing_ok=True)
+
+        # Cuộn xuống 1 trang bằng Page Down để chụp phần bài tập bên dưới nếu còn
+        scroll_ps = r"""
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.SendKeys]::SendWait('{PGDN}')
+"""
+        _run_ps(scroll_ps, timeout=10)
+        time.sleep(0.8)
+
+    return f"Đã mở trang bài tập Onluyen trên Chrome và gửi {sent_count} ảnh về Telegram."
 
 
 def send_text_to_telegram(chat_id: int, text: str) -> None:
