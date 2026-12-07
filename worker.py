@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import shutil
@@ -7,7 +8,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import httpx
 
@@ -15,7 +16,6 @@ from config import (
     AGENT_TIMEOUT_SECONDS,
     BASE_DIR,
     DEFAULT_SCRATCH_ROOT,
-    PROJECTS,
     RENDER_URL,
     SHELL_TIMEOUT_SECONDS,
     WORKER_POLL_INTERVAL,
@@ -43,13 +43,9 @@ logging.basicConfig(
 logger = logging.getLogger("AntigravityWorker")
 
 
-def resolve_project_path(project_key: str) -> Path:
-    info = PROJECTS.get(project_key)
-    if info:
-        p = Path(info["path"])
-        if p.exists():
-            return p
-    return Path(DEFAULT_SCRATCH_ROOT)
+def resolve_workspace_path() -> Path:
+    p = Path(DEFAULT_SCRATCH_ROOT)
+    return p if p.exists() else BASE_DIR
 
 
 def find_codex_executable() -> Optional[str]:
@@ -63,22 +59,64 @@ def find_codex_executable() -> Optional[str]:
     return None
 
 
-def get_git_status_short(cwd: Path) -> str:
+def parse_codex_json_event(line: str) -> tuple[Optional[str], Optional[str]]:
+    """
+    Parse một dòng JSONL từ `codex exec --json`.
+    Trả về (progress_text, final_agent_message).
+    """
+    stripped = line.strip()
+    if not stripped.startswith("{"):
+        return None, None
     try:
-        res = subprocess.run(
-            ["git", "status", "-s"],
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
+        evt = json.loads(stripped)
     except Exception:
-        pass
-    return ""
+        return None, None
+
+    etype = evt.get("type", "")
+    if etype == "thread.started":
+        return "🚀 Khởi tạo phiên Antigravity AI", None
+    if etype == "turn.started":
+        return "🧠 Đang phân tích yêu cầu...", None
+    if etype == "turn.completed":
+        return "✅ Đã xử lý xong", None
+
+    item = evt.get("item") or {}
+    itype = item.get("type", "")
+
+    if etype == "item.started":
+        if itype == "command_execution":
+            cmd = str(item.get("command") or "").strip()
+            return f"🔧 Đang chạy: {cmd[:80]}", None
+        if itype == "mcp_tool_call":
+            tool = str(item.get("tool") or item.get("name") or "tool")
+            return f"🔌 Gọi tool: {tool[:60]}", None
+        if itype == "reasoning":
+            return "🧠 Đang suy luận...", None
+
+    if etype == "item.completed":
+        if itype == "file_change":
+            changes = item.get("changes") or []
+            if changes and isinstance(changes, list):
+                paths = ", ".join(str(c.get("path", "")) for c in changes[:3])
+                return f"📝 Đã sửa file: {paths[:80]}", None
+            return "📝 Đã cập nhật file", None
+        if itype == "command_execution":
+            cmd = str(item.get("command") or "").strip()
+            code = item.get("exit_code")
+            if code is not None and code != 0:
+                return f"⚠️ Lệnh lỗi ({code}): {cmd[:60]}", None
+        if itype == "agent_message":
+            msg = str(item.get("text") or "").strip()
+            if msg:
+                return f"💬 {msg[:90]}", msg
+        if itype == "error":
+            err_msg = str(item.get("message") or "")
+            if "Model metadata" in err_msg or "Exceeded skills context budget" in err_msg:
+                return None, None
+            if err_msg:
+                return f"⚠️ {err_msg[:90]}", None
+
+    return None, None
 
 
 def run_shell_task(prompt: str, cwd: Path) -> tuple[str, str, str]:
@@ -86,6 +124,7 @@ def run_shell_task(prompt: str, cwd: Path) -> tuple[str, str, str]:
         res = subprocess.run(
             ["powershell", "-NoProfile", "-Command", prompt],
             cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -104,7 +143,11 @@ def run_shell_task(prompt: str, cwd: Path) -> tuple[str, str, str]:
         return "failed", "", str(exc)
 
 
-def run_agent_task(prompt: str, cwd: Path) -> tuple[str, str, str]:
+def run_agent_task(
+    prompt: str,
+    cwd: Path,
+    on_progress: Optional[Callable[[str], None]] = None,
+) -> tuple[str, str, str]:
     codex_bin = find_codex_executable()
     if not codex_bin:
         return (
@@ -115,8 +158,9 @@ def run_agent_task(prompt: str, cwd: Path) -> tuple[str, str, str]:
 
     full_prompt = (
         "Bạn là Antigravity Remote Worker đang thực thi yêu cầu từ Telegram cho chủ sở hữu.\n"
-        f"Thư mục làm việc: {cwd}\n"
-        "Hãy thực hiện đúng yêu cầu, chạy test/kiểm tra nếu phù hợp, và tóm tắt ngắn gọn kết quả bằng tiếng Việt.\n\n"
+        f"Thư mục gốc chứa các dự án: {cwd}\n"
+        "Hãy tự tìm đúng thư mục dự án liên quan trong workspace, thực hiện đúng yêu cầu, "
+        "chạy test/kiểm tra nếu phù hợp, và tóm tắt ngắn gọn kết quả bằng tiếng Việt.\n\n"
         f"Yêu cầu:\n{prompt}"
     )
 
@@ -129,6 +173,7 @@ def run_agent_task(prompt: str, cwd: Path) -> tuple[str, str, str]:
         cmd = [
             codex_bin,
             "exec",
+            "--json",
             "-C",
             str(cwd),
             "--skip-git-repo-check",
@@ -137,33 +182,47 @@ def run_agent_task(prompt: str, cwd: Path) -> tuple[str, str, str]:
             str(out_path),
             full_prompt,
         ]
-        res = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
-            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=AGENT_TIMEOUT_SECONDS,
         )
-        last_msg = ""
+
+        last_agent_msg = ""
+        last_sent_at = 0.0
+        start_at = time.time()
+
+        if proc.stdout is not None:
+            for line in iter(proc.stdout.readline, ""):
+                if time.time() - start_at > AGENT_TIMEOUT_SECONDS:
+                    proc.kill()
+                    return "failed", "", f"Agent chạy quá thời gian ({AGENT_TIMEOUT_SECONDS}s)."
+
+                prog, msg = parse_codex_json_event(line)
+                if msg:
+                    last_agent_msg = msg
+                if prog and on_progress:
+                    now = time.time()
+                    if now - last_sent_at >= 2.0 or prog.startswith(("🚀", "✅", "📝")):
+                        last_sent_at = now
+                        on_progress(prog)
+
+        returncode = proc.wait(timeout=30)
+
+        final_msg = ""
         if out_path.exists():
-            last_msg = out_path.read_text(encoding="utf-8", errors="replace").strip()
+            final_msg = out_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not final_msg:
+            final_msg = last_agent_msg
 
-        if not last_msg:
-            last_msg = "\n".join(
-                part for part in (res.stdout.strip(), res.stderr.strip()) if part
-            ).strip()
-
-        git_changes = get_git_status_short(cwd)
-        if git_changes:
-            last_msg = f"{last_msg}\n\n📂 Git status:\n{git_changes}".strip()
-
-        if res.returncode == 0:
-            return "done", last_msg or "(Hoàn tất)", ""
-        return "failed", last_msg, f"Codex exit code: {res.returncode}"
-    except subprocess.TimeoutExpired:
-        return "failed", "", f"Agent chạy quá thời gian ({AGENT_TIMEOUT_SECONDS}s)."
+        if returncode == 0:
+            return "done", final_msg or "(Hoàn tất)", ""
+        return "failed", final_msg, f"Codex exit code: {returncode}"
     except Exception as exc:
         return "failed", "", str(exc)
     finally:
@@ -173,14 +232,19 @@ def run_agent_task(prompt: str, cwd: Path) -> tuple[str, str, str]:
             pass
 
 
-def execute_task(task: dict) -> tuple[str, str, str]:
-    cwd = resolve_project_path(task.get("project", "scratch"))
+def execute_task(
+    task: dict,
+    on_progress: Optional[Callable[[str], None]] = None,
+) -> tuple[str, str, str]:
+    cwd = resolve_workspace_path()
     kind = task.get("kind", "agent")
     prompt = task.get("prompt", "")
-    logger.info("Bắt đầu task #%s [%s | %s] tại %s", task["id"], kind, task["project"], cwd)
+    logger.info("Bắt đầu task #%s [%s] tại %s", task["id"], kind, cwd)
     if kind == "shell":
+        if on_progress:
+            on_progress(f"🔧 Đang chạy lệnh: {prompt[:80]}")
         return run_shell_task(prompt, cwd)
-    return run_agent_task(prompt, cwd)
+    return run_agent_task(prompt, cwd, on_progress=on_progress)
 
 
 def main() -> None:
@@ -208,7 +272,20 @@ def main() -> None:
                 data = resp.json()
                 task = data.get("task")
                 if task:
-                    status, output, error = execute_task(task)
+                    def send_progress(line: str) -> None:
+                        try:
+                            client.post(
+                                f"{RENDER_URL}/api/worker/report",
+                                json={
+                                    "task_id": task["id"],
+                                    "status": "progress",
+                                    "output": line,
+                                },
+                            )
+                        except Exception:
+                            pass
+
+                    status, output, error = execute_task(task, on_progress=send_progress)
                     logger.info("Task #%s kết thúc với status=%s", task["id"], status)
                     client.post(
                         f"{RENDER_URL}/api/worker/report",

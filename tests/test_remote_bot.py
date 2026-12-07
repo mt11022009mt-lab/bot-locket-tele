@@ -1,5 +1,4 @@
 import asyncio
-import json
 import sys
 import tempfile
 import unittest
@@ -14,13 +13,19 @@ if str(ROOT_DIR) not in sys.path:
 
 import bot  # noqa: E402
 from bridge_server import start_bridge_server  # noqa: E402
+from config import LIVE_SERVICES  # noqa: E402
 from status_checker import check_single_service  # noqa: E402
 from task_store import TaskStore  # noqa: E402
-from worker import find_codex_executable, resolve_project_path, run_shell_task  # noqa: E402
+from worker import (  # noqa: E402
+    find_codex_executable,
+    parse_codex_json_event,
+    resolve_workspace_path,
+    run_shell_task,
+)
 
 
 class TestTaskStore(unittest.TestCase):
-    def test_enqueue_poll_and_report(self):
+    def test_enqueue_poll_progress_and_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_file = Path(tmp) / "tasks.json"
             store = TaskStore(state_file=state_file)
@@ -28,7 +33,7 @@ class TestTaskStore(unittest.TestCase):
                 chat_id=111,
                 user_id=222,
                 kind="agent",
-                project="zalo",
+                project="scratch",
                 prompt="Fix bug A",
             )
             self.assertEqual(task["status"], "pending")
@@ -39,22 +44,24 @@ class TestTaskStore(unittest.TestCase):
             self.assertEqual(polled["status"], "running")
             self.assertEqual(cancelled, [])
 
+            updated = store.update_progress(task["id"], "🔧 Đang chạy: npm test")
+            self.assertEqual(updated["progress_lines"], ["🔧 Đang chạy: npm test"])
+
             done = store.report(task_id=task["id"], status="done", output="Fixed!")
             self.assertEqual(done["status"], "done")
             self.assertEqual(done["output"], "Fixed!")
 
-            # Reload persistence
             store2 = TaskStore(state_file=state_file)
             loaded = store2.get_task(task["id"])
             self.assertEqual(loaded["status"], "done")
 
     def test_cancel_pending_and_running(self):
         store = TaskStore()
-        t1 = store.enqueue(chat_id=1, user_id=1, kind="shell", project="tele", prompt="dir")
+        t1 = store.enqueue(chat_id=1, user_id=1, kind="shell", project="scratch", prompt="dir")
         c1 = store.cancel(t1["id"])
         self.assertEqual(c1["status"], "cancelled")
 
-        t2 = store.enqueue(chat_id=1, user_id=1, kind="agent", project="tele", prompt="test")
+        t2 = store.enqueue(chat_id=1, user_id=1, kind="agent", project="scratch", prompt="test")
         store.poll_next(hostname="PC")
         store.cancel(t2["id"])
         _, cancelled = store.poll_next(hostname="PC")
@@ -62,14 +69,16 @@ class TestTaskStore(unittest.TestCase):
 
 
 class TestBridgeServer(unittest.TestCase):
-    def test_health_auth_poll_report(self):
+    def test_health_auth_poll_progress_and_report(self):
         store = TaskStore()
         notified = []
+        progressed = []
         server = start_bridge_server(
             port=0,
             store=store,
             bridge_secret="super-secret",
             on_task_finished=lambda t: notified.append(t),
+            on_task_progress=lambda t: progressed.append(t),
         )
         port = server.server_address[1]
         base = f"http://127.0.0.1:{port}"
@@ -79,7 +88,6 @@ class TestBridgeServer(unittest.TestCase):
                 self.assertEqual(r.status_code, 200)
                 self.assertEqual(r.json()["status"], "ok")
 
-                # Wrong secret -> 401
                 r_bad = client.post(
                     f"{base}/api/worker/poll",
                     headers={"X-Bridge-Secret": "wrong"},
@@ -88,7 +96,7 @@ class TestBridgeServer(unittest.TestCase):
                 self.assertEqual(r_bad.status_code, 401)
 
                 task = store.enqueue(
-                    chat_id=10, user_id=20, kind="shell", project="tele", prompt="echo hi"
+                    chat_id=10, user_id=20, kind="shell", project="scratch", prompt="echo hi"
                 )
                 r_poll = client.post(
                     f"{base}/api/worker/poll",
@@ -97,6 +105,14 @@ class TestBridgeServer(unittest.TestCase):
                 )
                 self.assertEqual(r_poll.status_code, 200)
                 self.assertEqual(r_poll.json()["task"]["id"], task["id"])
+
+                r_prog = client.post(
+                    f"{base}/api/worker/report",
+                    headers={"X-Bridge-Secret": "super-secret"},
+                    json={"task_id": task["id"], "status": "progress", "output": "🧠 Step 1"},
+                )
+                self.assertEqual(r_prog.status_code, 200)
+                self.assertEqual(len(progressed), 1)
 
                 r_rep = client.post(
                     f"{base}/api/worker/report",
@@ -111,25 +127,23 @@ class TestBridgeServer(unittest.TestCase):
             server.server_close()
 
 
-class TestStatusChecker(unittest.TestCase):
-    def test_supabase_401_is_healthy_and_540_is_down(self):
+class TestConfigAndStatus(unittest.TestCase):
+    def test_only_zalo_and_web_br34_configured(self):
+        keys = [s["key"] for s in LIVE_SERVICES]
+        self.assertEqual(keys, ["zalo", "web"])
+
+    def test_zalo_health_parse(self):
         async def _run():
             mock_client = MagicMock(spec=httpx.AsyncClient)
-            resp_401 = MagicMock(status_code=401)
-            mock_client.get = AsyncMock(return_value=resp_401)
-            res_ok = await check_single_service(
+            resp = MagicMock(status_code=200)
+            resp.json.return_value = {"botStatus": "running", "groups": 2, "uptime": 120}
+            mock_client.get = AsyncMock(return_value=resp)
+            res = await check_single_service(
                 mock_client,
-                {"key": "supabase", "label": "Supabase", "url": "https://x.supabase.co", "type": "supabase"},
+                {"key": "zalo", "label": "Zalo", "url": "https://x/health", "type": "zalo_health"},
             )
-            self.assertTrue(res_ok["ok"])
-
-            resp_540 = MagicMock(status_code=540)
-            mock_client.get = AsyncMock(return_value=resp_540)
-            res_paused = await check_single_service(
-                mock_client,
-                {"key": "supabase", "label": "Supabase", "url": "https://x.supabase.co", "type": "supabase"},
-            )
-            self.assertFalse(res_paused["ok"])
+            self.assertTrue(res["ok"])
+            self.assertIn("2 nhóm", res["detail"])
 
         asyncio.run(_run())
 
@@ -162,7 +176,7 @@ class TestBotSecurityAndHelpers(unittest.TestCase):
             update.callback_query = query
 
             with patch.object(bot, "ALLOWED_USER_IDS", {5678948474}), patch.object(bot, "STORE", fresh_store):
-                await bot.project_callback(update, MagicMock())
+                await bot.callback_router(update, MagicMock())
                 recent = fresh_store.list_recent(1)
                 self.assertEqual(len(recent), 1)
                 self.assertEqual(recent[0]["kind"], "shell")
@@ -172,14 +186,25 @@ class TestBotSecurityAndHelpers(unittest.TestCase):
 
 
 class TestWorkerHelpers(unittest.TestCase):
-    def test_resolve_project_and_shell(self):
-        p = resolve_project_path("tele")
+    def test_resolve_workspace_and_shell(self):
+        p = resolve_workspace_path()
         self.assertTrue(p.exists())
         status, out, err = run_shell_task("Write-Output 'ok_worker_test'", p)
         self.assertEqual(status, "done")
         self.assertIn("ok_worker_test", out)
         self.assertEqual(err, "")
         self.assertIsNotNone(find_codex_executable())
+
+    def test_parse_codex_json_event(self):
+        prog, msg = parse_codex_json_event('{"type":"thread.started","thread_id":"abc"}')
+        self.assertIn("Khởi tạo", prog)
+        self.assertIsNone(msg)
+
+        prog2, msg2 = parse_codex_json_event(
+            '{"type":"item.completed","item":{"type":"agent_message","text":"Xong rồi"}}'
+        )
+        self.assertIn("Xong rồi", prog2)
+        self.assertEqual(msg2, "Xong rồi")
 
 
 if __name__ == "__main__":

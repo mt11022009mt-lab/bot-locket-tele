@@ -2,7 +2,6 @@ import asyncio
 import logging
 import sys
 import time
-from pathlib import Path
 from typing import Optional
 
 from telegram import (
@@ -12,6 +11,7 @@ from telegram import (
     ReplyKeyboardMarkup,
     Update,
 )
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -26,7 +26,6 @@ from bridge_server import start_bridge_server
 from config import (
     BASE_DIR,
     PORT,
-    PROJECTS,
     get_allowed_user_ids,
     get_bot_token,
     get_bridge_secret,
@@ -34,7 +33,6 @@ from config import (
 from status_checker import check_all_services
 from task_store import TaskStore
 
-# Cấu hình UTF-8 cho console Windows nếu có
 if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -60,14 +58,8 @@ BRIDGE_SECRET = get_bridge_secret()
 
 STORE = TaskStore(state_file=BASE_DIR / "tasks_state.json")
 
-# Lưu project mặc định theo chat_id
-_selected_project: dict[int, str] = {}
 _main_loop: Optional[asyncio.AbstractEventLoop] = None
 _bot_app: Optional[Application] = None
-
-
-def get_project_for_chat(chat_id: int) -> str:
-    return _selected_project.get(chat_id, "scratch")
 
 
 def is_authorized(user_id: int) -> bool:
@@ -97,7 +89,7 @@ def split_message(text: str, max_len: int = 3800) -> list[str]:
 def get_main_keyboard() -> ReplyKeyboardMarkup:
     keyboard = [
         ["📊 Trạng thái Live", "🔄 Đánh thức Services"],
-        ["📁 Chọn Dự án", "📋 Danh sách Task"],
+        ["⚙️ Tiến trình AI", "📋 Danh sách Task"],
         ["❓ Hướng dẫn"],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
@@ -117,13 +109,48 @@ async def deny_unauthorized(update: Update) -> None:
         await update.message.reply_text(msg)
 
 
+def format_progress_text(task: dict) -> str:
+    tid = task["id"]
+    elapsed = ""
+    if task.get("started_at"):
+        elapsed = f" ({round(time.time() - task['started_at'])}s)"
+    lines = task.get("progress_lines") or []
+    header = (
+        f"⚙️ Task #{tid} đang chạy{elapsed}...\n"
+        f"Yêu cầu: {task['prompt'][:160]}\n"
+    )
+    if not lines:
+        return header + "\n📌 Tiến trình Antigravity:\n• Đang khởi động..."
+    recent = "\n".join(f"• {ln}" for ln in lines[-10:])
+    return f"{header}\n📌 Tiến trình Antigravity:\n{recent}"
+
+
+async def update_progress_message(task: dict) -> None:
+    if not _bot_app:
+        return
+    msg_id = task.get("progress_msg_id")
+    if not msg_id:
+        return
+    text = format_progress_text(task)
+    try:
+        await _bot_app.bot.edit_message_text(
+            chat_id=task["chat_id"],
+            message_id=msg_id,
+            text=text[:4000],
+        )
+    except BadRequest as exc:
+        if "Message is not modified" not in str(exc):
+            logger.debug("Không sửa được progress msg %s: %s", msg_id, exc)
+    except Exception as exc:
+        logger.debug("Lỗi update progress msg %s: %s", msg_id, exc)
+
+
 async def send_task_result(task: dict) -> None:
     if not _bot_app:
         return
     chat_id = task["chat_id"]
     tid = task["id"]
     status = task["status"]
-    proj = task["project"]
     kind = task["kind"]
     duration = ""
     if task.get("started_at") and task.get("finished_at"):
@@ -131,7 +158,7 @@ async def send_task_result(task: dict) -> None:
         duration = f" ({secs}s)"
 
     icon = "✅" if status == "done" else ("🚫" if status == "cancelled" else "❌")
-    header = f"{icon} Task #{tid} [{kind} | {proj}] -> {status.upper()}{duration}\n"
+    header = f"{icon} Task #{tid} [{kind}] -> {status.upper()}{duration}\n"
     header += f"Yêu cầu: {task['prompt'][:160]}\n"
     header += "-" * 32 + "\n"
 
@@ -143,6 +170,11 @@ async def send_task_result(task: dict) -> None:
             await _bot_app.bot.send_message(chat_id=chat_id, text=chunk)
         except Exception as exc:
             logger.error("Không gửi được kết quả task %s về Telegram: %s", tid, exc)
+
+
+def on_task_progress_from_thread(task: dict) -> None:
+    if _main_loop and _bot_app:
+        asyncio.run_coroutine_threadsafe(update_progress_message(task), _main_loop)
 
 
 def on_task_finished_from_thread(task: dict) -> None:
@@ -164,20 +196,18 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
 
-    proj = get_project_for_chat(update.effective_chat.id)
     worker = STORE.get_worker_status()
     w_state = "🟢 Online" if worker["online"] else "🔴 Offline"
 
     text = (
         "🤖 ANTIGRAVITY REMOTE CONTROL\n\n"
-        f"• Máy Windows Worker: {w_state}\n"
-        f"• Dự án đang chọn: {proj} ({PROJECTS[proj]['name']})\n\n"
+        f"• Máy Windows Worker: {w_state}\n\n"
         "Cách dùng nhanh:\n"
-        "• Nhắn thẳng yêu cầu bất kỳ → giao cho Antigravity xử lý code.\n"
-        "• /status → check live Bot Zalo, Web, Supabase & máy Windows.\n"
-        "• /cmd <lệnh> → chạy lệnh shell trên máy Windows.\n"
-        "• /projects → chuyển dự án mục tiêu.\n"
-        "• /tasks → xem hàng đợi & lịch sử task."
+        "• Nhắn thẳng yêu cầu bất kỳ → giao cho Antigravity xử lý code (tự cập nhật tiến trình live).\n"
+        "• /status → check live Bot Zalo (TK2), Web BR-34 & máy Windows.\n"
+        "• /progress → xem tiến trình Antigravity đang chạy đến đâu.\n"
+        "• /cmd <lệnh> → chạy lệnh PowerShell trên máy Windows.\n"
+        "• /shutdown → tắt máy tính từ xa (có xác nhận)."
     )
     await update.message.reply_text(text, reply_markup=get_main_keyboard())
 
@@ -188,18 +218,14 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     text = (
         "📖 HƯỚNG DẪN SỬ DỤNG\n\n"
-        "1. Giám sát dịch vụ (chạy 24/7 trên Render):\n"
-        "• /status — Check live Bot Zalo, ShopByBrays, Supabase & Worker\n"
-        "• /wake — Gọi đánh thức toàn bộ services\n\n"
-        "2. Giao việc cho Antigravity (cần Windows Worker bật):\n"
-        "• Nhắn tin bất kỳ hoặc /do <yêu cầu> — Giao việc AI sửa code/test/git\n"
-        "• /zalo <yêu cầu> — Giao thẳng vào dự án Bot Zalo\n"
-        "• /web <yêu cầu> — Giao thẳng vào dự án Web 3D/SMM\n"
-        "• /tele <yêu cầu> — Giao thẳng vào dự án Bot Telegram\n"
-        "• /mess <yêu cầu> — Giao thẳng vào dự án Bot Messenger\n"
+        "1. Giám sát dịch vụ (24/7 trên Render):\n"
+        "• /status — Check live Bot Zalo (Render TK2), Web BR-34 & Worker\n"
+        "• /wake — Gọi đánh thức Bot Zalo & Web BR-34\n\n"
+        "2. Giao việc cho Antigravity & Theo dõi tiến trình:\n"
+        "• Nhắn tin bất kỳ hoặc /do <yêu cầu> — Giao việc AI xử lý (hiện tiến trình live)\n"
+        "• /progress — Xem chi tiết tiến trình Antigravity đang làm đến đâu\n"
         "• /cmd <lệnh> — Chạy lệnh PowerShell trực tiếp (vd: /cmd git status)\n\n"
-        "3. Quản lý hàng đợi & Điều khiển máy:\n"
-        "• /projects — Chọn dự án mặc định\n"
+        "3. Điều khiển máy & Hàng đợi:\n"
         "• /tasks — Xem 10 task gần nhất\n"
         "• /cancel <id> — Hủy task đang chờ/chạy\n"
         "• /shutdown — Tắt máy tính Windows từ xa (có xác nhận)\n"
@@ -213,7 +239,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
 
-    wait_msg = await update.message.reply_text("⏳ Đang kiểm tra trạng thái các hệ thống...")
+    wait_msg = await update.message.reply_text("⏳ Đang kiểm tra trạng thái...")
     results = await check_all_services()
     worker = STORE.get_worker_status()
 
@@ -246,7 +272,7 @@ async def wake_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
 
-    wait_msg = await update.message.reply_text("🔔 Đang gửi tín hiệu đánh thức các services...")
+    wait_msg = await update.message.reply_text("🔔 Đang gửi tín hiệu đánh thức...")
     results = await check_all_services(timeout=25.0)
     lines = ["🔔 KẾT QUẢ ĐÁNH THỨC SERVICES\n"]
     for item in results:
@@ -255,39 +281,40 @@ async def wake_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await wait_msg.edit_text("\n".join(lines))
 
 
-async def projects_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def progress_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
 
-    current = get_project_for_chat(update.effective_chat.id)
-    buttons = []
-    for key, info in PROJECTS.items():
-        mark = "✅ " if key == current else ""
-        buttons.append([InlineKeyboardButton(f"{mark}{key}: {info['name']}", callback_data=f"proj:{key}")])
+    tasks = STORE.list_recent(10)
+    running = [t for t in tasks if t["status"] == "running"]
+    if running:
+        blocks = [format_progress_text(t) for t in running]
+        await update.message.reply_text("\n\n".join(blocks)[:4000])
+        return
 
+    if not tasks:
+        await update.message.reply_text("📭 Hiện không có task nào đang chạy hoặc đã chạy.")
+        return
+
+    latest = tasks[0]
+    lines = latest.get("progress_lines") or []
+    hist = "\n".join(f"• {ln}" for ln in lines[-8:]) if lines else "(Không có log bước)"
     await update.message.reply_text(
-        f"📁 Chọn dự án mặc định (hiện tại: {current}):",
-        reply_markup=InlineKeyboardMarkup(buttons),
+        f"ℹ️ Không có task nào đang chạy.\n"
+        f"Task gần nhất #{latest['id']} [{latest['status']}]:\n"
+        f"Yêu cầu: {latest['prompt'][:140]}\n\n"
+        f"📌 Các bước đã làm:\n{hist}"
     )
 
 
-async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not is_authorized(query.from_user.id):
         await query.answer("Không có quyền!", show_alert=True)
         return
 
     data = query.data or ""
-    if data.startswith("proj:"):
-        key = data.split(":", 1)[1]
-        if key in PROJECTS:
-            _selected_project[query.message.chat_id] = key
-            await query.answer(f"Đã chọn: {key}")
-            await query.edit_message_text(
-                f"✅ Đã chuyển dự án mặc định sang: {key} ({PROJECTS[key]['name']})\n"
-                f"Đường dẫn: {PROJECTS[key]['path']}"
-            )
-    elif data == "sys:shutdown_confirm":
+    if data == "sys:shutdown_confirm":
         task = STORE.enqueue(
             chat_id=query.message.chat_id,
             user_id=query.from_user.id,
@@ -312,26 +339,10 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await query.edit_message_text("❌ Đã hủy thao tác tắt máy.")
 
 
-async def use_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update.effective_user.id):
-        return await deny_unauthorized(update)
-
-    if not context.args:
-        return await projects_command(update, context)
-    key = context.args[0].lower().strip()
-    if key not in PROJECTS:
-        valid = ", ".join(PROJECTS.keys())
-        await update.message.reply_text(f"⚠️ Không có dự án '{key}'. Chọn một trong: {valid}")
-        return
-    _selected_project[update.effective_chat.id] = key
-    await update.message.reply_text(f"✅ Dự án mặc định: {key} ({PROJECTS[key]['name']})")
-
-
 async def enqueue_and_reply(
     update: Update,
     *,
     kind: str,
-    project: str,
     prompt: str,
 ) -> None:
     prompt = prompt.strip()
@@ -343,47 +354,35 @@ async def enqueue_and_reply(
         chat_id=update.effective_chat.id,
         user_id=update.effective_user.id,
         kind=kind,
-        project=project,
+        project="scratch",
         prompt=prompt,
     )
     worker = STORE.get_worker_status()
     if worker["online"]:
-        note = "⏳ Máy Windows đang Online — sẽ nhận và xử lý trong vài giây!"
+        note = "⏳ Máy Windows đang Online — sẽ nhận và cập nhật tiến trình tại đây!"
     else:
         note = "📥 Máy Windows đang Offline — đã xếp hàng, bật máy lên là tự làm ngay!"
 
-    await update.message.reply_text(
-        f"📝 Đã tạo Task #{task['id']}\n"
-        f"• Loại: {kind} | Dự án: {project}\n"
-        f"• Nội dung: {prompt[:200]}\n"
+    sent = await update.message.reply_text(
+        f"📝 Đã tạo Task #{task['id']} [{kind}]\n"
+        f"Yêu cầu: {prompt[:200]}\n"
         f"{note}"
     )
+    STORE.set_progress_msg_id(task["id"], sent.message_id)
 
 
 async def do_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
     prompt = " ".join(context.args) if context.args else ""
-    project = get_project_for_chat(update.effective_chat.id)
-    await enqueue_and_reply(update, kind="agent", project=project, prompt=prompt)
-
-
-def make_project_shortcut(project_key: str):
-    async def _handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not is_authorized(update.effective_user.id):
-            return await deny_unauthorized(update)
-        prompt = " ".join(context.args) if context.args else ""
-        await enqueue_and_reply(update, kind="agent", project=project_key, prompt=prompt)
-
-    return _handler
+    await enqueue_and_reply(update, kind="agent", prompt=prompt)
 
 
 async def cmd_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
     cmd_text = " ".join(context.args) if context.args else ""
-    project = get_project_for_chat(update.effective_chat.id)
-    await enqueue_and_reply(update, kind="shell", project=project, prompt=cmd_text)
+    await enqueue_and_reply(update, kind="shell", prompt=cmd_text)
 
 
 async def tasks_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -406,7 +405,7 @@ async def tasks_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     for t in tasks:
         ic = icons.get(t["status"], "•")
         lines.append(
-            f"{ic} #{t['id']} [{t['kind']}|{t['project']}] {t['status']} — {t['prompt'][:60]}"
+            f"{ic} #{t['id']} [{t['kind']}] {t['status']} — {t['prompt'][:60]}"
         )
     await update.message.reply_text("\n".join(lines))
 
@@ -449,7 +448,6 @@ async def abort_shutdown_command(update: Update, context: ContextTypes.DEFAULT_T
     await enqueue_and_reply(
         update,
         kind="shell",
-        project="scratch",
         prompt="shutdown /a",
     )
 
@@ -459,8 +457,7 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return await deny_unauthorized(update)
 
     text = (update.message.text or "").strip()
-    project = get_project_for_chat(update.effective_chat.id)
-    await enqueue_and_reply(update, kind="agent", project=project, prompt=text)
+    await enqueue_and_reply(update, kind="agent", prompt=text)
 
 
 async def post_init_callback(app: Application) -> None:
@@ -468,12 +465,12 @@ async def post_init_callback(app: Application) -> None:
     _main_loop = asyncio.get_running_loop()
     _bot_app = app
     commands = [
-        BotCommand("status", "Check live Zalo, Web, Supabase & Worker"),
+        BotCommand("status", "Check live Bot Zalo (TK2), Web BR-34 & Worker"),
         BotCommand("do", "Giao việc cho Antigravity AI"),
+        BotCommand("progress", "Xem tiến trình Antigravity đang chạy"),
         BotCommand("cmd", "Chạy lệnh PowerShell trên máy Windows"),
-        BotCommand("projects", "Chọn dự án mặc định"),
         BotCommand("tasks", "Xem danh sách task"),
-        BotCommand("wake", "Đánh thức các service"),
+        BotCommand("wake", "Đánh thức Bot Zalo & Web BR-34"),
         BotCommand("cancel", "Hủy task theo ID"),
         BotCommand("shutdown", "Tắt máy tính Windows từ xa"),
         BotCommand("abortshutdown", "Hủy lệnh tắt máy"),
@@ -495,8 +492,7 @@ def run_bot() -> None:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("wake", wake_command))
-    app.add_handler(CommandHandler("projects", projects_command))
-    app.add_handler(CommandHandler("use", use_command))
+    app.add_handler(CommandHandler("progress", progress_command))
     app.add_handler(CommandHandler("do", do_command))
     app.add_handler(CommandHandler("cmd", cmd_command))
     app.add_handler(CommandHandler("tasks", tasks_command))
@@ -504,14 +500,11 @@ def run_bot() -> None:
     app.add_handler(CommandHandler("shutdown", shutdown_command))
     app.add_handler(CommandHandler("abortshutdown", abort_shutdown_command))
 
-    for proj_key in ("zalo", "web", "tele", "mess", "scratch"):
-        app.add_handler(CommandHandler(proj_key, make_project_shortcut(proj_key)))
-
-    app.add_handler(CallbackQueryHandler(project_callback))
+    app.add_handler(CallbackQueryHandler(callback_router))
 
     app.add_handler(MessageHandler(filters.Regex("^📊 Trạng thái Live$"), status_command))
     app.add_handler(MessageHandler(filters.Regex("^🔄 Đánh thức Services$"), wake_command))
-    app.add_handler(MessageHandler(filters.Regex("^📁 Chọn Dự án$"), projects_command))
+    app.add_handler(MessageHandler(filters.Regex("^⚙️ Tiến trình AI$"), progress_command))
     app.add_handler(MessageHandler(filters.Regex("^📋 Danh sách Task$"), tasks_command))
     app.add_handler(MessageHandler(filters.Regex("^❓ Hướng dẫn$"), help_command))
 
@@ -532,6 +525,7 @@ def main() -> None:
         store=STORE,
         bridge_secret=BRIDGE_SECRET,
         on_task_finished=on_task_finished_from_thread,
+        on_task_progress=on_task_progress_from_thread,
     )
 
     if not TELEGRAM_BOT_TOKEN:

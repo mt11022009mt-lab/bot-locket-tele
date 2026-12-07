@@ -16,6 +16,7 @@ def make_handler(
     bridge_secret: str,
     start_time: float,
     on_task_finished: Optional[Callable[[dict], None]] = None,
+    on_task_progress: Optional[Callable[[dict], None]] = None,
 ):
     class BridgeHandler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, payload: dict) -> None:
@@ -104,6 +105,12 @@ def make_handler(
                     return
 
                 if status == "progress":
+                    task = store.update_progress(task_id, output)
+                    if task and on_task_progress:
+                        try:
+                            on_task_progress(task)
+                        except Exception as exc:
+                            logger.error("Progress callback failed: %s", exc)
                     self._send_json(200, {"ok": True})
                     return
 
@@ -139,6 +146,7 @@ def start_bridge_server(
     store: TaskStore,
     bridge_secret: str,
     on_task_finished: Optional[Callable[[dict], None]] = None,
+    on_task_progress: Optional[Callable[[dict], None]] = None,
 ) -> ThreadingHTTPServer:
     start_time = time.time()
     handler_cls = make_handler(
@@ -146,6 +154,7 @@ def start_bridge_server(
         bridge_secret=bridge_secret,
         start_time=start_time,
         on_task_finished=on_task_finished,
+        on_task_progress=on_task_progress,
     )
     server = ThreadingHTTPServer(("0.0.0.0", port), handler_cls)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

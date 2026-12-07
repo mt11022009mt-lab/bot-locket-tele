@@ -38,36 +38,12 @@ WORKER_OFFLINE_THRESHOLD = float(os.getenv("WORKER_OFFLINE_THRESHOLD", "20.0"))
 AGENT_TIMEOUT_SECONDS = int(os.getenv("AGENT_TIMEOUT_SECONDS", "600"))
 SHELL_TIMEOUT_SECONDS = int(os.getenv("SHELL_TIMEOUT_SECONDS", "120"))
 
-# Mapping alias -> đường dẫn dự án trên máy Windows
 DEFAULT_SCRATCH_ROOT = os.getenv(
     "SCRATCH_ROOT",
     r"C:\Users\Administrator\.gemini\antigravity\scratch",
 )
 
-PROJECTS: dict[str, dict[str, str]] = {
-    "scratch": {
-        "name": "Workspace Tổng (scratch)",
-        "path": DEFAULT_SCRATCH_ROOT,
-    },
-    "zalo": {
-        "name": "Bot Zalo (zalo-link-guard)",
-        "path": rf"{DEFAULT_SCRATCH_ROOT}\zalo-link-guard",
-    },
-    "tele": {
-        "name": "Bot Telegram (bot-locket-tele)",
-        "path": rf"{DEFAULT_SCRATCH_ROOT}\locket_telegram_bot",
-    },
-    "web": {
-        "name": "Web 3D / SMM (br34_3d_web)",
-        "path": rf"{DEFAULT_SCRATCH_ROOT}\br34_3d_web",
-    },
-    "mess": {
-        "name": "Bot Messenger (messenger-group-bot)",
-        "path": rf"{DEFAULT_SCRATCH_ROOT}\messenger-group-bot",
-    },
-}
-
-# Các dịch vụ live cần theo dõi 24/7 trên Render
+# Chỉ theo dõi 2 dịch vụ chính theo yêu cầu
 LIVE_SERVICES: list[dict[str, str]] = [
     {
         "key": "zalo",
@@ -77,14 +53,8 @@ LIVE_SERVICES: list[dict[str, str]] = [
     },
     {
         "key": "web",
-        "label": "🌐 ShopByBrays Web (Vercel)",
+        "label": "🌐 Web BR-34 (ShopByBrays)",
         "url": "https://shopbybrays.vercel.app",
         "type": "http",
-    },
-    {
-        "key": "supabase",
-        "label": "🗄️ Supabase (shopmmo)",
-        "url": "https://fvkwcmztfxmdvyjlqcve.supabase.co/rest/v1/",
-        "type": "supabase",
     },
 ]

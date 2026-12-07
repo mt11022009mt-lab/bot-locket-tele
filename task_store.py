@@ -78,6 +78,8 @@ class TaskStore:
                 "created_at": time.time(),
                 "started_at": None,
                 "finished_at": None,
+                "progress_msg_id": None,
+                "progress_lines": [],
                 "output": "",
                 "error": "",
             }
@@ -108,6 +110,28 @@ class TaskStore:
                     self._save_locked()
                     break
             return next_task, cancelled
+
+    def set_progress_msg_id(self, task_id: str, msg_id: int) -> None:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task:
+                task["progress_msg_id"] = msg_id
+                self._save_locked()
+
+    def update_progress(self, task_id: str, line: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                return None
+            clean = line.strip()
+            if clean:
+                lines = task.setdefault("progress_lines", [])
+                if not lines or lines[-1] != clean:
+                    lines.append(clean)
+                    if len(lines) > 15:
+                        task["progress_lines"] = lines[-15:]
+                    self._save_locked()
+            return dict(task)
 
     def report(
         self,
