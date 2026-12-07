@@ -62,7 +62,8 @@ STORE = TaskStore(state_file=BASE_DIR / "tasks_state.json")
 _main_loop: Optional[asyncio.AbstractEventLoop] = None
 _bot_app: Optional[Application] = None
 _agy_sessions_cache: dict[int, list[dict]] = {}
-_pending_agy_input: set[int] = set()
+_files_cache: dict[int, list[dict]] = {}
+_pending_input_mode: dict[int, str] = {}  # chat_id -> "agy" | "shell" | "getfile"
 
 LEGACY_BUTTON_TEXTS = {
     "❌ Hủy thao tác",
@@ -71,6 +72,8 @@ LEGACY_BUTTON_TEXTS = {
     "👥 Danh sách bạn bè",
     "📸 Hướng dẫn đăng bài",
     "🚪 Đăng xuất",
+    "🔄 Đánh thức Services",
+    "❓ Hướng dẫn",
 }
 
 
@@ -101,8 +104,8 @@ def split_message(text: str, max_len: int = 3800) -> list[str]:
 def get_main_keyboard() -> ReplyKeyboardMarkup:
     keyboard = [
         ["🤖 Antigravity", "📊 Trạng thái Live"],
-        ["📸 Chụp màn hình", "⚙️ Tiến trình AI"],
-        ["📋 Danh sách Task", "💻 Hệ thống"],
+        ["📥 Lấy File về Tele", "⚙️ Tiến trình AI"],
+        ["📸 Chụp màn hình", "💻 Hệ thống"],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
@@ -115,8 +118,8 @@ def build_system_menu_markup() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("📦 Git Status", callback_data="sys:git_status"),
             ],
             [
-                InlineKeyboardButton("🔔 Bật/Tắt Đồng bộ Anti", callback_data="sys:agy_sync"),
-                InlineKeyboardButton("📖 Hướng dẫn", callback_data="sys:help"),
+                InlineKeyboardButton("🔔 Đồng bộ Anti (Bật/Tắt)", callback_data="sys:agy_sync"),
+                InlineKeyboardButton("⌨️ Chạy lệnh Shell", callback_data="sys:shell_ask"),
             ],
             [
                 InlineKeyboardButton("🟢 Hủy tắt máy", callback_data="sys:abort_shutdown"),
@@ -124,6 +127,15 @@ def build_system_menu_markup() -> InlineKeyboardMarkup:
             ],
         ]
     )
+
+
+def build_files_menu_markup(files: list[dict]) -> InlineKeyboardMarkup:
+    buttons = []
+    for idx, f in enumerate(files[:8]):
+        label = f"📄 {f.get('name', 'file')[:28]} ({f.get('time', '')})"
+        buttons.append([InlineKeyboardButton(label, callback_data=f"file:get:{idx}")])
+    buttons.append([InlineKeyboardButton("⌨️ Nhập đường dẫn file khác", callback_data="file:ask")])
+    return InlineKeyboardMarkup(buttons)
 
 
 def build_agy_menu_markup(sessions: list[dict]) -> InlineKeyboardMarkup:
@@ -234,6 +246,30 @@ async def send_task_result(task: dict) -> None:
                 )
         except Exception as exc:
             logger.error("Lỗi gửi menu Antigravity: %s", exc)
+        return
+
+    if kind == "list_files" and status == "done":
+        try:
+            files = json.loads(task.get("output") or "[]")
+        except Exception:
+            files = []
+        _files_cache[chat_id] = files
+        text = (
+            "📥 CHỌN FILE MUỐN TẢI VỀ TELEGRAM\n(8 file mới sửa/tạo gần nhất trong workspace):"
+            if files
+            else "📥 Chưa tìm thấy file nào trong workspace."
+        )
+        markup = build_files_menu_markup(files)
+        msg_id = task.get("progress_msg_id")
+        try:
+            if msg_id:
+                await _bot_app.bot.edit_message_text(
+                    chat_id=chat_id, message_id=msg_id, text=text, reply_markup=markup
+                )
+            else:
+                await _bot_app.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+        except Exception as exc:
+            logger.error("Lỗi gửi menu file: %s", exc)
         return
 
     header = f"{icon} Task #{tid} [{kind}] -> {status.upper()}{duration}\n"
@@ -370,13 +406,25 @@ async def progress_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     tasks = STORE.list_recent(10)
     running = [t for t in tasks if t["status"] == "running"]
+    pending_or_running = [t for t in tasks if t["status"] in ("pending", "running")]
+    markup = (
+        InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🛑 Hủy task đang chờ/chạy", callback_data="task:cancel_menu")]]
+        )
+        if pending_or_running
+        else None
+    )
+
     if running:
         blocks = [format_progress_text(t) for t in running]
-        await update.message.reply_text("\n\n".join(blocks)[:4000])
+        await update.message.reply_text("\n\n".join(blocks)[:4000], reply_markup=markup)
         return
 
     if not tasks:
-        await update.message.reply_text("📭 Hiện không có task nào đang chạy hoặc đã chạy.")
+        await update.message.reply_text(
+            "📭 Hiện không có task nào đang chạy hoặc đã chạy.",
+            reply_markup=get_main_keyboard(),
+        )
         return
 
     latest = tasks[0]
@@ -386,8 +434,30 @@ async def progress_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         f"ℹ️ Không có task nào đang chạy.\n"
         f"Task gần nhất #{latest['id']} [{latest['status']}]:\n"
         f"Yêu cầu: {latest['prompt'][:140]}\n\n"
-        f"📌 Các bước đã làm:\n{hist}"
+        f"📌 Các bước đã làm:\n{hist}",
+        reply_markup=markup or get_main_keyboard(),
     )
+
+
+async def files_menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    worker = STORE.get_worker_status()
+    if not worker["online"]:
+        await update.message.reply_text(
+            "🔴 Máy Windows Worker đang Offline — chưa quét được file từ máy.",
+            reply_markup=get_main_keyboard(),
+        )
+        return
+    task = STORE.enqueue(
+        chat_id=update.effective_chat.id,
+        user_id=update.effective_user.id,
+        kind="list_files",
+        project="scratch",
+        prompt="Liệt kê 8 file mới nhất trong workspace",
+    )
+    sent = await update.message.reply_text("⏳ Đang quét các file mới nhất trên máy Windows...")
+    STORE.set_progress_msg_id(task["id"], sent.message_id)
 
 
 async def system_menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -404,9 +474,9 @@ async def system_menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def legacy_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
-    _pending_agy_input.discard(update.effective_chat.id)
+    _pending_input_mode.pop(update.effective_chat.id, None)
     await update.message.reply_text(
-        "🔄 Đã xóa bàn phím cũ và cập nhật menu điều khiển mới cho sếp!",
+        "🔄 Đã xóa bàn phím cũ và cập nhật menu 6 nút mới cho sếp!",
         reply_markup=get_main_keyboard(),
     )
 
@@ -565,12 +635,80 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"➕ Đã gửi lệnh tạo phiên chat mới (Task #{task['id']}).\n"
             f"Worker sẽ mở phiên mới trên Antigravity và chụp màn hình gửi về đây!"
         )
+    elif data == "sys:shell_ask":
+        _pending_input_mode[query.message.chat_id] = "shell"
+        await query.answer("Gõ lệnh PowerShell!")
+        await query.edit_message_text(
+            "⌨️ Sếp hãy gõ lệnh PowerShell muốn chạy trên máy Windows:",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Hủy nhập", callback_data="input:cancel")]]
+            ),
+        )
+    elif data == "file:ask":
+        _pending_input_mode[query.message.chat_id] = "getfile"
+        await query.answer("Gõ tên/đường dẫn file!")
+        await query.edit_message_text(
+            "📄 Sếp hãy gõ đường dẫn hoặc tên file muốn tải về Telegram:",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Hủy nhập", callback_data="input:cancel")]]
+            ),
+        )
+    elif data.startswith("file:get:"):
+        idx_str = data.split(":", 2)[2]
+        files = _files_cache.get(query.message.chat_id, [])
+        if not idx_str.isdigit() or int(idx_str) >= len(files):
+            await query.answer("Danh sách cũ, hãy bấm lại Lấy File về Tele", show_alert=True)
+            return
+        chosen = files[int(idx_str)]
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="getfile",
+            project="scratch",
+            prompt=chosen["path"],
+        )
+        await query.answer(f"Đang gửi {chosen['name']}...")
+        await query.edit_message_text(f"📤 Đang tải file `{chosen['rel']}` gửi về Telegram (Task #{task['id']})...")
+    elif data == "task:cancel_menu":
+        active = [t for t in STORE.list_recent(10) if t["status"] in ("pending", "running")]
+        if not active:
+            await query.answer("Không có task nào đang chờ/chạy.")
+            await query.edit_message_text("ℹ️ Hiện không còn task nào đang chờ hoặc chạy.")
+            return
+        btns = [
+            [
+                InlineKeyboardButton(
+                    f"🛑 Hủy #{t['id']} [{t['status']}]: {t['prompt'][:25]}",
+                    callback_data=f"task:cancel:{t['id']}",
+                )
+            ]
+            for t in active
+        ]
+        await query.answer()
+        await query.edit_message_text(
+            "Chọn task muốn hủy:",
+            reply_markup=InlineKeyboardMarkup(btns),
+        )
+    elif data.startswith("task:cancel:"):
+        tid = data.split(":", 2)[2]
+        task = STORE.cancel(tid)
+        await query.answer("Đã xử lý hủy!")
+        if task:
+            await query.edit_message_text(f"🚫 Task #{tid} -> trạng thái: {task['status']}")
+        else:
+            await query.edit_message_text(f"⚠️ Không tìm thấy task #{tid}")
+    elif data == "input:cancel":
+        _pending_input_mode.pop(query.message.chat_id, None)
+        await query.answer("Đã hủy")
+        await query.edit_message_text("❌ Đã hủy chế độ nhập.")
     elif data == "agy:prompt":
-        _pending_agy_input.add(query.message.chat_id)
+        _pending_input_mode[query.message.chat_id] = "agy"
         await query.answer("Gõ nội dung gửi vào Anti!")
         await query.edit_message_text(
-            "✍️ Sếp hãy gõ tin nhắn tiếp theo để gửi THẲNG vào cửa sổ Antigravity đang mở.\n"
-            "(Gõ /cancelinput nếu đổi ý không gửi nữa)."
+            "✍️ Sếp hãy gõ tin nhắn tiếp theo để gửi THẲNG vào cửa sổ Antigravity đang mở:",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Hủy nhập", callback_data="input:cancel")]]
+            ),
         )
     elif data == "agy:screen":
         task = STORE.enqueue(
@@ -762,8 +900,8 @@ async def abort_shutdown_command(update: Update, context: ContextTypes.DEFAULT_T
 async def cancel_input_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
-    _pending_agy_input.discard(update.effective_chat.id)
-    await update.message.reply_text("❌ Đã hủy chế độ nhập cho Antigravity.", reply_markup=get_main_keyboard())
+    _pending_input_mode.pop(update.effective_chat.id, None)
+    await update.message.reply_text("❌ Đã hủy chế độ nhập.", reply_markup=get_main_keyboard())
 
 
 async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -772,9 +910,15 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     text = (update.message.text or "").strip()
     chat_id = update.effective_chat.id
-    if chat_id in _pending_agy_input:
-        _pending_agy_input.discard(chat_id)
+    mode = _pending_input_mode.pop(chat_id, None)
+    if mode == "agy":
         await enqueue_and_reply(update, kind="agy_send", prompt=text)
+        return
+    if mode == "shell":
+        await enqueue_and_reply(update, kind="shell", prompt=text)
+        return
+    if mode == "getfile":
+        await enqueue_and_reply(update, kind="getfile", prompt=text)
         return
     await enqueue_and_reply(update, kind="agent", prompt=text)
 
@@ -843,24 +987,18 @@ async def post_init_callback(app: Application) -> None:
     _main_loop = asyncio.get_running_loop()
     _bot_app = app
     commands = [
-        BotCommand("agy", "Bắn lệnh thẳng vào cửa sổ Antigravity (hoặc mở menu)"),
-        BotCommand("anti", "Xem 5 lịch sử chat Antigravity & tạo phiên New"),
-        BotCommand("agysync", "Bật/tắt tự đẩy câu trả lời Antigravity về Telegram"),
-        BotCommand("getfile", "Tải file từ máy Windows về Telegram"),
-        BotCommand("screen", "Chụp màn hình máy Windows gửi về Telegram"),
-        BotCommand("status", "Check live Bot Zalo (TK2), Web BR-34 & Worker"),
-        BotCommand("do", "Giao việc cho AI chạy ngầm"),
-        BotCommand("progress", "Xem tiến trình task đang chạy"),
-        BotCommand("cmd", "Chạy lệnh PowerShell trên máy Windows"),
-        BotCommand("tasks", "Xem danh sách task"),
-        BotCommand("wake", "Đánh thức Bot Zalo & Web BR-34"),
-        BotCommand("cancel", "Hủy task theo ID"),
-        BotCommand("shutdown", "Tắt máy tính Windows từ xa"),
-        BotCommand("abortshutdown", "Hủy lệnh tắt máy"),
-        BotCommand("help", "Hướng dẫn sử dụng"),
-        BotCommand("myid", "Xem Telegram User ID"),
+        BotCommand("start", "Làm mới bàn phím nút bấm điều khiển"),
     ]
     await app.bot.set_my_commands(commands)
+    for uid in ALLOWED_USER_IDS:
+        try:
+            await app.bot.send_message(
+                chat_id=uid,
+                text="🔄 Bot đã cập nhật bàn phím 6 nút mới (đã bỏ nút Hủy thao tác cũ)!",
+                reply_markup=get_main_keyboard(),
+            )
+        except Exception as exc:
+            logger.debug("Không gửi được bàn phím mới cho %s: %s", uid, exc)
 
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -893,10 +1031,11 @@ def run_bot() -> None:
 
     app.add_handler(MessageHandler(filters.Regex("^🤖 Antigravity$"), anti_menu_command))
     app.add_handler(MessageHandler(filters.Regex("^📊 Trạng thái Live$"), status_command))
-    app.add_handler(MessageHandler(filters.Regex("^📸 Chụp màn hình$"), screen_command))
+    app.add_handler(MessageHandler(filters.Regex("^📥 Lấy File về Tele$"), files_menu_command))
     app.add_handler(MessageHandler(filters.Regex("^⚙️ Tiến trình AI$"), progress_command))
-    app.add_handler(MessageHandler(filters.Regex("^📋 Danh sách Task$"), tasks_command))
+    app.add_handler(MessageHandler(filters.Regex("^📸 Chụp màn hình$"), screen_command))
     app.add_handler(MessageHandler(filters.Regex("^💻 Hệ thống$"), system_menu_command))
+    app.add_handler(MessageHandler(filters.Regex("^📋 Danh sách Task$"), tasks_command))
 
     # Chặn các nút bấm cũ từ bàn phím Locket trước đây để không bị đẩy nhầm vào AI
     app.add_handler(MessageHandler(filters.Text(LEGACY_BUTTON_TEXTS), legacy_button_handler))

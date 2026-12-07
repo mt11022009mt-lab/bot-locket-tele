@@ -12,7 +12,11 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import bot  # noqa: E402
-from agy_bridge import TranscriptWatcher, list_recent_conversations  # noqa: E402
+from agy_bridge import (  # noqa: E402
+    TranscriptWatcher,
+    extract_mentioned_files,
+    list_recent_conversations,
+)
 from bridge_server import start_bridge_server  # noqa: E402
 from config import LIVE_SERVICES  # noqa: E402
 from status_checker import check_single_service  # noqa: E402
@@ -274,6 +278,14 @@ class TestWorkerHelpers(unittest.TestCase):
 
             replies = watcher.poll_new_replies()
             self.assertEqual(replies, [("conv-123", "new reply!")])
+
+    def test_extract_mentioned_files_finds_real_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "report.txt"
+            fp.write_text("hello", encoding="utf-8")
+            uri = fp.as_uri()
+            found = extract_mentioned_files(f"Đã tạo [report.txt]({uri}) xong!")
+            self.assertEqual([p.resolve() for p in found], [fp.resolve()])
 
 
 if __name__ == "__main__":

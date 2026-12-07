@@ -16,8 +16,10 @@ from agy_bridge import (
     TranscriptWatcher,
     capture_screen_to_file,
     create_new_antigravity_chat,
+    extract_mentioned_files,
     is_agy_sync_enabled,
     list_recent_conversations,
+    list_recent_scratch_files,
     send_document_to_telegram,
     send_photo_to_telegram,
     send_prompt_to_antigravity,
@@ -205,6 +207,7 @@ def run_agent_task(
     cwd: Path,
     on_progress: Optional[Callable[[str], None]] = None,
     attachment_paths: Optional[list[Path]] = None,
+    chat_id: Optional[int] = None,
 ) -> tuple[str, str, str]:
     codex_bin = find_codex_executable()
     if not codex_bin:
@@ -264,12 +267,31 @@ def run_agent_task(
         last_agent_msg = ""
         last_sent_at = 0.0
         start_at = time.time()
+        changed_files: list[Path] = []
 
         if proc.stdout is not None:
             for line in iter(proc.stdout.readline, ""):
                 if time.time() - start_at > AGENT_TIMEOUT_SECONDS:
                     proc.kill()
                     return "failed", "", f"Agent chạy quá thời gian ({AGENT_TIMEOUT_SECONDS}s)."
+
+                stripped_line = line.strip()
+                if stripped_line.startswith("{"):
+                    try:
+                        raw_evt = json.loads(stripped_line)
+                        if (
+                            raw_evt.get("type") == "item.completed"
+                            and (raw_evt.get("item") or {}).get("type") == "file_change"
+                        ):
+                            for ch in (raw_evt["item"].get("changes") or []):
+                                fp = ch.get("path") if isinstance(ch, dict) else None
+                                if fp:
+                                    p = Path(fp)
+                                    if not p.is_absolute():
+                                        p = cwd / p
+                                    changed_files.append(p)
+                    except Exception:
+                        pass
 
                 prog, msg = parse_codex_json_event(line)
                 if msg:
@@ -289,6 +311,21 @@ def run_agent_task(
             final_msg = last_agent_msg
 
         if returncode == 0:
+            if chat_id:
+                to_send: list[Path] = []
+                seen_p: set[str] = set()
+                for p in changed_files + extract_mentioned_files(final_msg):
+                    k = str(p).lower()
+                    if k not in seen_p and p.exists() and p.is_file():
+                        seen_p.add(k)
+                        to_send.append(p)
+                for fp in to_send[:5]:
+                    try:
+                        send_document_to_telegram(
+                            chat_id, fp, caption=f"📎 File vừa tạo/sửa: {fp.name}"
+                        )
+                    except Exception:
+                        pass
             return "done", final_msg or "(Hoàn tất)", ""
         return "failed", final_msg, f"Codex exit code: {returncode}"
     except Exception as exc:
@@ -355,6 +392,13 @@ def execute_task(
         label = "BẬT" if state else "TẮT"
         return "done", f"🔔 Đồng bộ câu trả lời Antigravity -> Telegram: {label}", ""
 
+    if kind == "list_files":
+        try:
+            files = list_recent_scratch_files(limit=8)
+            return "done", json.dumps(files, ensure_ascii=False), ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi liệt kê file: {exc}"
+
     if kind == "getfile":
         raw_p = prompt.strip().strip('"').strip("'")
         target = Path(raw_p)
@@ -390,7 +434,11 @@ def execute_task(
             on_progress(f"🔧 Đang chạy lệnh: {prompt[:80]}")
         return run_shell_task(prompt, cwd)
     return run_agent_task(
-        prompt, cwd, on_progress=on_progress, attachment_paths=saved_paths
+        prompt,
+        cwd,
+        on_progress=on_progress,
+        attachment_paths=saved_paths,
+        chat_id=task.get("chat_id"),
     )
 
 

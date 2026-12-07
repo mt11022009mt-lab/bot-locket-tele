@@ -1,14 +1,16 @@
 import json
+import re
 import subprocess
 import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import unquote
 
 import httpx
 
-from config import get_allowed_user_ids, get_bot_token
+from config import DEFAULT_SCRATCH_ROOT, get_allowed_user_ids, get_bot_token
 
 ANTIGRAVITY_BRAIN_DIR = Path(
     r"C:\Users\Administrator\.gemini\antigravity\brain"
@@ -386,8 +388,77 @@ class TranscriptWatcher:
         user_ids = get_allowed_user_ids()
         for conv_id, content in replies:
             msg = f"🤖 Antigravity ({conv_id}) trả lời:\n\n{content}"
+            attached_files = extract_mentioned_files(content)
             for uid in user_ids:
                 try:
                     send_text_to_telegram(uid, msg)
+                    for fp in attached_files[:5]:
+                        send_document_to_telegram(
+                            uid, fp, caption=f"📎 File từ Antigravity ({conv_id}): {fp.name}"
+                        )
                 except Exception:
                     pass
+
+
+_IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "_tele_uploads"}
+_IGNORED_EXTS = {".pyc", ".log", ".tmp"}
+
+
+def extract_mentioned_files(content: str) -> list[Path]:
+    """Tìm các file thực tế (trong scratch/brain) được Antigravity nhắc tới trong câu trả lời."""
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    # 1. Markdown links dạng file:///C:/...
+    for match in re.findall(r"file:///([^\s\)\]#\"']+)", content):
+        decoded = unquote(match).replace("/", "\\")
+        p = Path(decoded)
+        key = str(p).lower()
+        if key not in seen and p.exists() and p.is_file() and p.suffix.lower() not in _IGNORED_EXTS:
+            seen.add(key)
+            found.append(p)
+
+    # 2. Đường dẫn Windows trực tiếp C:\...
+    for match in re.findall(r"([A-Za-z]:\\[^\s\)\]\*\"'<>|]+\.[A-Za-z0-9]{1,8})", content):
+        p = Path(match.rstrip(".,;:"))
+        key = str(p).lower()
+        if key not in seen and p.exists() and p.is_file() and p.suffix.lower() not in _IGNORED_EXTS:
+            seen.add(key)
+            found.append(p)
+
+    return found
+
+
+def list_recent_scratch_files(limit: int = 8) -> list[dict[str, str]]:
+    """Liệt kê các file mới sửa/tạo gần nhất trong workspace scratch để bấm chọn tải về Tele."""
+    root = Path(DEFAULT_SCRATCH_ROOT)
+    if not root.exists():
+        return []
+
+    candidates: list[tuple[float, Path]] = []
+    for p in root.rglob("*"):
+        if any(part in _IGNORED_DIRS for part in p.parts):
+            continue
+        if not p.is_file() or p.suffix.lower() in _IGNORED_EXTS:
+            continue
+        try:
+            st = p.stat()
+            if st.st_size == 0 or st.st_size > 49 * 1024 * 1024:
+                continue
+            candidates.append((st.st_mtime, p))
+        except Exception:
+            continue
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    results: list[dict[str, str]] = []
+    for mtime, p in candidates[:limit]:
+        rel = str(p.relative_to(root))
+        results.append(
+            {
+                "name": p.name,
+                "rel": rel,
+                "path": str(p),
+                "time": datetime.fromtimestamp(mtime).strftime("%H:%M %d/%m"),
+            }
+        )
+    return results
