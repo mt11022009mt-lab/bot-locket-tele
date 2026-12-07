@@ -2,6 +2,7 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,6 @@ import httpx
 
 from agy_bridge import (
     CREATE_NO_WINDOW,
-    capture_screen_to_file,
     send_photo_to_telegram,
     send_text_to_telegram,
 )
@@ -145,6 +145,14 @@ def _scan_pending_assignments(page: Any) -> list[str]:
         return []
 
 
+def _take_page_screenshot(page: Any, full_page: bool = False) -> Path:
+    tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+    shot = Path(tmp.name)
+    tmp.close()
+    page.screenshot(path=str(shot), full_page=full_page)
+    return shot
+
+
 def check_onluyen_via_cdp(chat_id: int) -> str:
     from playwright.sync_api import sync_playwright
 
@@ -158,7 +166,7 @@ def check_onluyen_via_cdp(chat_id: int) -> str:
         items = _scan_pending_assignments(page)
         page.wait_for_timeout(800)
 
-        shot = capture_screen_to_file()
+        shot = _take_page_screenshot(page, full_page=True)
         try:
             if not items:
                 send_photo_to_telegram(
@@ -190,7 +198,7 @@ def solve_onluyen_via_cdp(chat_id: int) -> str:
 
         items = _scan_pending_assignments(page)
         if not items:
-            shot = capture_screen_to_file()
+            shot = _take_page_screenshot(page, full_page=True)
             try:
                 send_photo_to_telegram(
                     chat_id,
@@ -245,7 +253,7 @@ def solve_onluyen_via_cdp(chat_id: int) -> str:
         )
 
         page.wait_for_timeout(8000)
-        shot = capture_screen_to_file()
+        shot = _take_page_screenshot(page, full_page=False)
         try:
             cap = (
                 "⚡ Đã mở bài và bấm 'Tự Động Điền Siêu Tốc'! Chụp sau 8s:"
