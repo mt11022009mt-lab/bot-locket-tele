@@ -155,6 +155,38 @@ def _take_page_screenshot(page: Any, full_page: bool = False) -> Path:
     return shot
 
 
+def _take_scrolled_screenshots(page: Any, max_shots: int = 4) -> list[Path]:
+    """Chụp trang hiện tại và tự động cuộn container có thanh cuộn dọc cho tới đáy."""
+    shots: list[Path] = []
+    for idx in range(max_shots):
+        shots.append(_take_page_screenshot(page, full_page=False))
+        if idx == max_shots - 1:
+            break
+        scrolled = page.evaluate(
+            """() => {
+              const all = [document.scrollingElement, ...Array.from(document.querySelectorAll('div, main, section'))];
+              let target = null;
+              let bestSpan = 0;
+              for (const el of all) {
+                if (!el) continue;
+                const span = el.scrollHeight - el.clientHeight;
+                if (span > 60 && el.clientHeight > 200 && span > bestSpan) {
+                  bestSpan = span;
+                  target = el;
+                }
+              }
+              if (!target) return false;
+              const before = target.scrollTop;
+              target.scrollTop = Math.min(target.scrollHeight, before + Math.floor(target.clientHeight * 0.85));
+              return target.scrollTop > before + 10;
+            }"""
+        )
+        if not scrolled:
+            break
+        page.wait_for_timeout(500)
+    return shots
+
+
 def check_onluyen_via_cdp(chat_id: int) -> str:
     from playwright.sync_api import sync_playwright
 
@@ -168,53 +200,59 @@ def check_onluyen_via_cdp(chat_id: int) -> str:
         items = _scan_pending_assignments(page)
         page.wait_for_timeout(800)
 
-        shot = _take_page_screenshot(page, full_page=True)
+        shots = _take_scrolled_screenshots(page, max_shots=4)
         try:
             if not items:
-                send_photo_to_telegram(
-                    chat_id,
-                    shot,
-                    caption="✅ Hiện không có bài tập nào cần làm trên Onluyen!",
-                )
-                return "Không có bài tập nào cần làm trên Onluyen."
+                for i, shot in enumerate(shots):
+                    cap = (
+                        "✅ Hiện không có bài tập nào cần làm trên Onluyen!"
+                        if i == 0
+                        else f"📚 Onluyen (trang {i + 1})"
+                    )
+                    send_photo_to_telegram(chat_id, shot, caption=cap)
+                return f"Không có bài tập nào cần làm trên Onluyen ({len(shots)} ảnh)."
+
             preview = "\n".join(f"• {it}" for it in items[:8])
             from agy_bridge import get_bot_token
 
             token = get_bot_token()
-            if token:
-                reply_markup = json.dumps(
-                    {
-                        "inline_keyboard": [
-                            [
-                                {
-                                    "text": f"⚡ Tự động giải {len(items)} bài ngay",
-                                    "callback_data": "onluyen:solve",
-                                }
+            for i, shot in enumerate(shots):
+                if i == 0 and token:
+                    reply_markup = json.dumps(
+                        {
+                            "inline_keyboard": [
+                                [
+                                    {
+                                        "text": f"⚡ Tự động giải {len(items)} bài ngay",
+                                        "callback_data": "onluyen:solve",
+                                    }
+                                ]
                             ]
-                        ]
-                    },
-                    ensure_ascii=False,
-                )
-                with httpx.Client(timeout=30.0) as client:
-                    with open(shot, "rb") as f:
-                        client.post(
-                            f"https://api.telegram.org/bot{token}/sendPhoto",
-                            data={
-                                "chat_id": str(chat_id),
-                                "caption": f"📚 Có {len(items)} bài tập cần làm trên Onluyen:\n{preview}"[:1000],
-                                "reply_markup": reply_markup,
-                            },
-                            files={"photo": ("onluyen.png", f, "image/png")},
-                        )
-            else:
-                send_photo_to_telegram(
-                    chat_id,
-                    shot,
-                    caption=f"📚 Có {len(items)} bài tập cần làm trên Onluyen:\n{preview}"[:1000],
-                )
-            return f"Tìm thấy {len(items)} bài tập cần làm."
+                        },
+                        ensure_ascii=False,
+                    )
+                    with httpx.Client(timeout=30.0) as client:
+                        with open(shot, "rb") as f:
+                            client.post(
+                                f"https://api.telegram.org/bot{token}/sendPhoto",
+                                data={
+                                    "chat_id": str(chat_id),
+                                    "caption": f"📚 Có {len(items)} bài tập cần làm trên Onluyen:\n{preview}"[:1000],
+                                    "reply_markup": reply_markup,
+                                },
+                                files={"photo": ("onluyen.png", f, "image/png")},
+                            )
+                else:
+                    cap = (
+                        f"📚 Có {len(items)} bài tập cần làm trên Onluyen:\n{preview}"[:1000]
+                        if i == 0
+                        else f"📚 Onluyen (trang {i + 1})"
+                    )
+                    send_photo_to_telegram(chat_id, shot, caption=cap)
+            return f"Tìm thấy {len(items)} bài tập cần làm ({len(shots)} ảnh)."
         finally:
-            shot.unlink(missing_ok=True)
+            for shot in shots:
+                shot.unlink(missing_ok=True)
 
 
 def is_zero_unanswered_modal(modal_text: str) -> bool:
