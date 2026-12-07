@@ -289,11 +289,17 @@ class TestWorkerRouting(unittest.TestCase):
         self.assertEqual(o1, "quota ok")
         mq.assert_called_once()
 
-        with mock.patch.object(worker, "check_onluyen_assignments", return_value="onluyen ok") as mo:
-            s2, o2, _ = worker.execute_task(self._task("onluyen"))
+        with mock.patch.object(worker, "check_onluyen_via_cdp", return_value="onluyen ok") as mo:
+            s2, o2, _ = worker.execute_task(self._task("onluyen_check"))
         self.assertEqual(s2, "done")
         self.assertEqual(o2, "onluyen ok")
         mo.assert_called_once()
+
+        with mock.patch.object(worker, "solve_onluyen_via_cdp", return_value="solved ok") as ms:
+            s3, o3, _ = worker.execute_task(self._task("onluyen_solve"))
+        self.assertEqual(s3, "done")
+        self.assertEqual(o3, "solved ok")
+        ms.assert_called_once()
 
 
 # -------------------------------------------------------------

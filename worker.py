@@ -13,7 +13,6 @@ from agy_bridge import (
     TranscriptWatcher,
     capture_screen_to_file,
     check_antigravity_quota,
-    check_onluyen_assignments,
     create_new_antigravity_chat,
     list_recent_conversations,
     list_recent_scratch_files,
@@ -24,6 +23,7 @@ from agy_bridge import (
     set_agy_sync_enabled,
     set_follow_auto,
 )
+from onluyen_auto import check_onluyen_via_cdp, solve_onluyen_via_cdp
 from config import (
     BASE_DIR,
     DEFAULT_SCRATCH_ROOT,
@@ -185,12 +185,19 @@ def execute_task(
         except Exception as exc:
             return "failed", "", f"Lỗi kiểm tra Quota Antigravity: {exc}"
 
-    if kind == "onluyen":
+    if kind in ("onluyen", "onluyen_check"):
         try:
-            msg = check_onluyen_assignments(task["chat_id"])
+            msg = check_onluyen_via_cdp(task["chat_id"])
             return "done", msg, ""
         except Exception as exc:
             return "failed", "", f"Lỗi kiểm tra bài tập Onluyen: {exc}"
+
+    if kind == "onluyen_solve":
+        try:
+            msg = solve_onluyen_via_cdp(task["chat_id"])
+            return "done", msg, ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi tự động làm bài Onluyen: {exc}"
 
     if kind == "agy_follow":
         conv_id = prompt.strip()

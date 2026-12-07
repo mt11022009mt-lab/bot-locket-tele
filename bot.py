@@ -718,6 +718,26 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         await query.answer("Đang chụp màn hình...")
         await query.edit_message_text(f"📸 Đang chụp màn hình gửi về Telegram (Task #{task['id']})...")
+    elif data == "onluyen:check":
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="onluyen_check",
+            project="scratch",
+            prompt="Kiểm tra bài tập cần làm trên Onluyen",
+        )
+        await query.answer("Đang check Onluyen...")
+        await query.edit_message_text(f"🔍 Đang mở Chrome quét bài tập cần làm trên Onluyen (Task #{task['id']})...")
+    elif data == "onluyen:solve":
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="onluyen_solve",
+            project="scratch",
+            prompt="Mở bài tập Onluyen và chạy Tự Động Điền Siêu Tốc",
+        )
+        await query.answer("Đang chạy giải bài!")
+        await query.edit_message_text(f"⚡ Đang mở bài chưa làm trên Onluyen và kích hoạt Onluyen AI (Task #{task['id']})...")
 
 
 async def enqueue_and_reply(
@@ -803,7 +823,14 @@ async def quota_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def onluyen_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
-    await enqueue_and_reply(update, kind="onluyen", prompt="Kiểm tra bài tập cần làm trên Onluyen")
+    buttons = [
+        [InlineKeyboardButton("🔍 Check bài cần làm", callback_data="onluyen:check")],
+        [InlineKeyboardButton("⚡ Tự động giải bài (Tool AI)", callback_data="onluyen:solve")],
+    ]
+    await update.message.reply_text(
+        "📚 ONLUYEN AUTO — Chọn thao tác:",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
 
 
 async def agysync_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
