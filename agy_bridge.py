@@ -582,7 +582,16 @@ class TranscriptWatcher:
                     pass
 
 
-_IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "_tele_uploads"}
+_IGNORED_DIRS = {
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "_tele_uploads",
+    "locket_telegram_bot",
+}
+_IGNORED_FILES = {"agy_active_conv.json", "agy_sync_state.json", "tasks_state.json"}
 _IGNORED_EXTS = {".pyc", ".log", ".tmp", ".exe", ".dll", ".asar", ".bin"}
 
 
@@ -596,7 +605,7 @@ def find_newly_modified_scratch_files(since_ts: float, limit: int = 3) -> list[P
     for p in root.rglob("*"):
         if any(part in _IGNORED_DIRS for part in p.parts):
             continue
-        if not p.is_file() or p.suffix.lower() in _IGNORED_EXTS:
+        if not p.is_file() or p.name in _IGNORED_FILES or p.suffix.lower() in _IGNORED_EXTS:
             continue
         try:
             st = p.stat()
