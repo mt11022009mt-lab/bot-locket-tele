@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import shutil
@@ -176,11 +177,40 @@ def check_onluyen_via_cdp(chat_id: int) -> str:
                 )
                 return "Không có bài tập nào cần làm trên Onluyen."
             preview = "\n".join(f"• {it}" for it in items[:8])
-            send_photo_to_telegram(
-                chat_id,
-                shot,
-                caption=f"📚 Có {len(items)} bài tập cần làm trên Onluyen:\n{preview}"[:1000],
-            )
+            from agy_bridge import get_bot_token
+
+            token = get_bot_token()
+            if token:
+                reply_markup = json.dumps(
+                    {
+                        "inline_keyboard": [
+                            [
+                                {
+                                    "text": f"⚡ Tự động giải {len(items)} bài ngay",
+                                    "callback_data": "onluyen:solve",
+                                }
+                            ]
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+                with httpx.Client(timeout=30.0) as client:
+                    with open(shot, "rb") as f:
+                        client.post(
+                            f"https://api.telegram.org/bot{token}/sendPhoto",
+                            data={
+                                "chat_id": str(chat_id),
+                                "caption": f"📚 Có {len(items)} bài tập cần làm trên Onluyen:\n{preview}"[:1000],
+                                "reply_markup": reply_markup,
+                            },
+                            files={"photo": ("onluyen.png", f, "image/png")},
+                        )
+            else:
+                send_photo_to_telegram(
+                    chat_id,
+                    shot,
+                    caption=f"📚 Có {len(items)} bài tập cần làm trên Onluyen:\n{preview}"[:1000],
+                )
             return f"Tìm thấy {len(items)} bài tập cần làm."
         finally:
             shot.unlink(missing_ok=True)

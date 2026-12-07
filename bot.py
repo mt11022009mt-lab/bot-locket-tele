@@ -823,14 +823,7 @@ async def quota_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def onluyen_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
-    buttons = [
-        [InlineKeyboardButton("🔍 Check bài cần làm", callback_data="onluyen:check")],
-        [InlineKeyboardButton("⚡ Tự động giải bài (Tool AI)", callback_data="onluyen:solve")],
-    ]
-    await update.message.reply_text(
-        "📚 ONLUYEN AUTO — Chọn thao tác:",
-        reply_markup=InlineKeyboardMarkup(buttons),
-    )
+    await enqueue_and_reply(update, kind="onluyen_check", prompt="Kiểm tra bài tập cần làm trên Onluyen")
 
 
 async def agysync_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
