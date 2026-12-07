@@ -181,17 +181,20 @@ def build_agy_menu_markup(sessions: list[dict]) -> InlineKeyboardMarkup:
 
 
 async def deny_unauthorized(update: Update) -> None:
-    uid = update.effective_user.id if update.effective_user else "?"
-    if not ALLOWED_USER_IDS:
-        msg = (
-            f"🔒 Bot chưa cấu hình ALLOWED_USER_IDS.\n"
-            f"ID của bạn là: {uid}\n"
-            f"Hãy thêm ALLOWED_USER_IDS={uid} vào biến môi trường Render và file .env rồi thử lại."
-        )
-    else:
-        msg = f"⛔ Bạn không có quyền điều khiển bot này. (ID: {uid})"
-    if update.message:
-        await update.message.reply_text(msg)
+    """Im lặng tuyệt đối với mọi tài khoản ngoài ALLOWED_USER_IDS để chống spam."""
+    return
+
+
+# -------------------------------------------------------------
+# COMMAND HANDLERS
+# -------------------------------------------------------------
+
+
+async def myid_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id if update.effective_user else None
+    if ALLOWED_USER_IDS and (uid is None or not is_authorized(uid)):
+        return
+    await update.message.reply_text(f"🆔 Telegram User ID của bạn: {uid}")
 
 
 def format_progress_text(task: dict) -> str:
@@ -319,16 +322,6 @@ def on_task_progress_from_thread(task: dict) -> None:
 def on_task_finished_from_thread(task: dict) -> None:
     if _main_loop and _bot_app:
         asyncio.run_coroutine_threadsafe(send_task_result(task), _main_loop)
-
-
-# -------------------------------------------------------------
-# COMMAND HANDLERS
-# -------------------------------------------------------------
-
-
-async def myid_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    uid = update.effective_user.id if update.effective_user else "?"
-    await update.message.reply_text(f"🆔 Telegram User ID của bạn: {uid}")
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -470,7 +463,6 @@ async def legacy_button_handler(update: Update, context: ContextTypes.DEFAULT_TY
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not is_authorized(query.from_user.id):
-        await query.answer("Không có quyền!", show_alert=True)
         return
 
     data = query.data or ""

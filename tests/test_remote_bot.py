@@ -446,6 +446,29 @@ class TestSecurityHardening(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_unauthorized_user_gets_zero_replies(self):
+        import asyncio
+        bot = _try_import("bot")
+        if bot is None:
+            self.skipTest("bot.py import lỗi")
+
+        async def _run():
+            upd = mock.MagicMock()
+            upd.effective_user.id = 999999999
+            upd.message.reply_text = mock.AsyncMock()
+            upd.callback_query.from_user.id = 999999999
+            upd.callback_query.answer = mock.AsyncMock()
+
+            with mock.patch.object(bot, "ALLOWED_USER_IDS", {5678948474}):
+                await bot.deny_unauthorized(upd)
+                await bot.myid_command(upd, mock.MagicMock())
+                await bot.callback_router(upd, mock.MagicMock())
+
+            upd.message.reply_text.assert_not_called()
+            upd.callback_query.answer.assert_not_called()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
