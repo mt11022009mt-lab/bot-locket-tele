@@ -12,6 +12,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import bot  # noqa: E402
+from agy_bridge import list_recent_conversations  # noqa: E402
 from bridge_server import start_bridge_server  # noqa: E402
 from config import LIVE_SERVICES  # noqa: E402
 from status_checker import check_single_service  # noqa: E402
@@ -239,6 +240,15 @@ class TestWorkerHelpers(unittest.TestCase):
         )
         self.assertIn("Xong rồi", prog2)
         self.assertEqual(msg2, "Xong rồi")
+
+    def test_list_recent_conversations_reads_real_or_empty(self):
+        convs = list_recent_conversations(limit=5)
+        self.assertIsInstance(convs, list)
+        self.assertLessEqual(len(convs), 5)
+        for c in convs:
+            self.assertIn("short_id", c)
+            self.assertIn("title", c)
+            self.assertIn("messages", c)
 
 
 if __name__ == "__main__":

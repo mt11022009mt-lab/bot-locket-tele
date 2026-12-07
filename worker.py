@@ -12,6 +12,13 @@ from typing import Callable, Optional
 
 import httpx
 
+from agy_bridge import (
+    capture_screen_to_file,
+    create_new_antigravity_chat,
+    list_recent_conversations,
+    send_photo_to_telegram,
+    send_prompt_to_antigravity,
+)
 from config import (
     AGENT_TIMEOUT_SECONDS,
     BASE_DIR,
@@ -311,6 +318,42 @@ def execute_task(
     if kind == "download":
         listed = "\n".join(f"- {p}" for p in saved_paths)
         return "done", f"📥 Đã tải file về máy:\n{listed}", ""
+
+    if kind == "agy_list":
+        try:
+            convs = list_recent_conversations(limit=5)
+            return "done", json.dumps(convs, ensure_ascii=False), ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi đọc lịch sử Antigravity: {exc}"
+
+    if kind == "agy_send":
+        try:
+            msg = send_prompt_to_antigravity(task["chat_id"], prompt)
+            return "done", msg, ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi gửi vào Antigravity: {exc}"
+
+    if kind == "agy_new":
+        try:
+            msg = create_new_antigravity_chat(task["chat_id"])
+            return "done", msg, ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi tạo phiên mới Antigravity: {exc}"
+
+    if kind == "screen":
+        try:
+            shot = capture_screen_to_file()
+            try:
+                send_photo_to_telegram(
+                    task["chat_id"],
+                    shot,
+                    caption="📸 Ảnh chụp màn hình máy Windows hiện tại",
+                )
+            finally:
+                shot.unlink(missing_ok=True)
+            return "done", "📸 Đã gửi ảnh chụp màn hình về Telegram.", ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi chụp màn hình: {exc}"
 
     if kind == "shell":
         if on_progress:
