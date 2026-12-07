@@ -240,10 +240,13 @@ def run_agent_task(
         out_path = Path(tmp.name)
 
     try:
+        codex_model = os.getenv("CODEX_MODEL", "gpt-6-luna").strip()
+        model_args = ["-m", codex_model] if codex_model else []
         cmd = [
             codex_bin,
             "exec",
             "--json",
+            *model_args,
             "-C",
             str(cwd),
             "--skip-git-repo-check",
@@ -265,6 +268,7 @@ def run_agent_task(
         )
 
         last_agent_msg = ""
+        last_error_msg = ""
         last_sent_at = 0.0
         start_at = time.time()
         changed_files: list[Path] = []
@@ -279,6 +283,10 @@ def run_agent_task(
                 if stripped_line.startswith("{"):
                     try:
                         raw_evt = json.loads(stripped_line)
+                        if raw_evt.get("type") == "turn.failed":
+                            err_obj = raw_evt.get("error") or {}
+                            if isinstance(err_obj, dict) and err_obj.get("message"):
+                                last_error_msg = str(err_obj["message"])
                         if (
                             raw_evt.get("type") == "item.completed"
                             and (raw_evt.get("item") or {}).get("type") == "file_change"
@@ -327,7 +335,7 @@ def run_agent_task(
                     except Exception:
                         pass
             return "done", final_msg or "(Hoàn tất)", ""
-        return "failed", final_msg, f"Codex exit code: {returncode}"
+        return "failed", final_msg or last_error_msg, f"Codex exit code: {returncode}"
     except Exception as exc:
         return "failed", "", str(exc)
     finally:
