@@ -1,12 +1,11 @@
 import json
-import re
+import os
 import subprocess
 import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import unquote
 
 import httpx
 
@@ -16,6 +15,15 @@ ANTIGRAVITY_BRAIN_DIR = Path(
     r"C:\Users\Administrator\.gemini\antigravity\brain"
 )
 SYNC_STATE_FILE = Path(__file__).resolve().parent / "agy_sync_state.json"
+ACTIVE_CONV_FILE = Path(__file__).resolve().parent / "agy_active_conv.json"
+
+# Chặn cửa sổ console đen bật lên khi gọi PowerShell ngầm (sửa lỗi che màn hình lúc chụp ảnh)
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+try:  # Pillow là tuỳ chọn: có thì chụp màn hình không cần mở bất kỳ tiến trình con nào
+    from PIL import ImageGrab
+except Exception:
+    ImageGrab = None
 
 
 def _clean_user_text(raw: str) -> str:
@@ -92,6 +100,71 @@ def list_recent_conversations(limit: int = 5) -> list[dict[str, Any]]:
     return results
 
 
+def find_newest_main_conversation() -> str:
+    """Trả về id của phiên chat chính (có USER_INPUT) mới nhất hiện có."""
+    if not ANTIGRAVITY_BRAIN_DIR.exists():
+        return ""
+    log_files = sorted(
+        ANTIGRAVITY_BRAIN_DIR.glob("*/.system_generated/logs/transcript.jsonl"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for log_path in log_files[:10]:
+        if _is_main_conversation(log_path):
+            return log_path.parent.parent.parent.name
+    return ""
+
+
+# -------------------------------------------------------------
+# Trạng thái phiên chat đang theo dõi (đọc bởi Worker, ghi bởi lệnh từ Telegram)
+# -------------------------------------------------------------
+
+
+def _read_follow_state() -> dict[str, Any]:
+    if not ACTIVE_CONV_FILE.exists():
+        return {"active_conv_id": "", "auto": True}
+    try:
+        data = json.loads(ACTIVE_CONV_FILE.read_text(encoding="utf-8"))
+        conv_id = str(data.get("active_conv_id") or "")
+        auto = bool(data.get("auto", not conv_id))
+        return {"active_conv_id": conv_id, "auto": auto}
+    except Exception:
+        return {"active_conv_id": "", "auto": True}
+
+
+def _write_follow_state(conv_id: str, auto: bool) -> str:
+    ACTIVE_CONV_FILE.write_text(
+        json.dumps({"active_conv_id": conv_id, "auto": bool(auto)}, indent=2),
+        encoding="utf-8",
+    )
+    return conv_id
+
+
+def get_active_conv_id() -> str:
+    """Trả về full conversation-id đang theo dõi ('' nếu đang ở chế độ tự nhận phiên mới)."""
+    return str(_read_follow_state()["active_conv_id"])
+
+
+def is_follow_auto() -> bool:
+    """True nếu đang ở chế độ tự bám theo phiên chat mới nhất phát sinh USER_INPUT."""
+    return bool(_read_follow_state()["auto"])
+
+
+def set_active_conv_id(conv_id: str) -> str:
+    """Ghim theo dõi đúng 1 phiên chat cụ thể (full conversation id)."""
+    return _write_follow_state(conv_id.strip(), auto=False)
+
+
+def set_follow_auto() -> str:
+    """Chuyển sang chế độ tự nhận: theo dõi phiên chat mới nhất vừa phát sinh USER_INPUT."""
+    return _write_follow_state("", auto=True)
+
+
+def set_auto_follow_conv(conv_id: str) -> str:
+    """Ở chế độ tự nhận, khi 1 phiên vừa phát sinh USER_INPUT thì bám theo phiên đó."""
+    return _write_follow_state(conv_id.strip(), auto=True)
+
+
 def _run_ps(script: str, timeout: int = 20) -> tuple[int, str, str]:
     res = subprocess.run(
         ["powershell", "-NoProfile", "-STA", "-Command", script],
@@ -101,14 +174,56 @@ def _run_ps(script: str, timeout: int = 20) -> tuple[int, str, str]:
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        creationflags=CREATE_NO_WINDOW,
     )
     return res.returncode, res.stdout.strip(), res.stderr.strip()
 
 
+_FOCUS_ANTIGRAVITY_PS = r"""
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinApiFocus {{
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}}
+"@
+$proc = Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowHandle -ne 0 }} | Select-Object -First 1
+if (-not $proc) {{
+    Write-Error "Khong tim thay cua so Antigravity dang mo tren man hinh."
+    exit 2
+}}
+[WinApiFocus]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null
+[WinApiFocus]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
+"""
+
+
+def focus_antigravity_window() -> None:
+    """Đưa cửa sổ Antigravity lên trên cùng trước khi chụp/nhập (PowerShell chạy ẩn hoàn toàn)."""
+    code, _, err = _run_ps(_FOCUS_ANTIGRAVITY_PS, timeout=15)
+    if code != 0:
+        raise RuntimeError(err or "Không tìm thấy cửa sổ Antigravity đang mở.")
+    time.sleep(0.4)
+
+
 def capture_screen_to_file() -> Path:
+    """Chụp toàn màn hình ra file PNG mà KHÔNG mở bất kỳ cửa sổ console nào.
+
+    Ưu tiên Pillow ImageGrab (thuần Python), nếu thiếu Pillow thì mới rơi xuống
+    PowerShell chạy ẩn với CREATE_NO_WINDOW.
+    """
     tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
     tmp_path = Path(tmp.name)
     tmp.close()
+
+    if ImageGrab is not None:
+        try:
+            img = ImageGrab.grab(all_screens=True)
+            img.save(str(tmp_path), "PNG")
+            if tmp_path.exists() and tmp_path.stat().st_size > 0:
+                return tmp_path
+        except Exception:
+            pass
 
     ps = rf"""
 Add-Type -AssemblyName System.Windows.Forms
@@ -125,6 +240,15 @@ $bmp.Dispose()
     if code != 0 or not tmp_path.exists():
         raise RuntimeError(f"Không chụp được màn hình: {err}")
     return tmp_path
+
+
+def capture_antigravity_to_file() -> Path:
+    """Đưa Antigravity lên trên cùng rồi mới chụp màn hình (không bị cửa sổ khác che)."""
+    try:
+        focus_antigravity_window()
+    except Exception:
+        pass  # vẫn chụp nếu không focus được
+    return capture_screen_to_file()
 
 
 def send_photo_to_telegram(chat_id: int, photo_path: Path, caption: str = "") -> None:
@@ -147,6 +271,7 @@ def focus_and_send_keys_to_antigravity(
 ) -> None:
     """
     Focus cửa sổ Antigravity đang mở trên Windows desktop và gửi phím tắt / dán text.
+    PowerShell chạy ẩn với CREATE_NO_WINDOW nên không còn hiện cửa sổ đen.
     """
     set_clip = ""
     if text_to_paste is not None:
@@ -186,9 +311,21 @@ Start-Sleep -Milliseconds 400
         raise RuntimeError(err or f"Lỗi điều khiển cửa sổ Antigravity (exit {code})")
 
 
-def send_prompt_to_antigravity(chat_id: int, prompt: str) -> str:
+def send_prompt_to_antigravity(
+    chat_id: int,
+    prompt: str,
+    attachment_paths: Optional[list[Path]] = None,
+) -> str:
+    """Bắn thẳng prompt (kèm đường dẫn file đính kèm nếu có) vào ô chat Antigravity IDE."""
+    full_text = prompt
+    if attachment_paths:
+        listed = "\n".join(f"- {p}" for p in attachment_paths)
+        full_text = (
+            f"{prompt}\n\n"
+            f"📎 File đính kèm từ Telegram đã được tải sẵn tại:\n{listed}"
+        )
     focus_and_send_keys_to_antigravity(
-        text_to_paste=prompt,
+        text_to_paste=full_text,
         press_enter=True,
     )
     time.sleep(2.0)
@@ -211,19 +348,21 @@ def create_new_antigravity_chat(chat_id: int) -> str:
     # Ctrl+Shift+L tạo phiên chat mới trong Antigravity Agent panel
     focus_and_send_keys_to_antigravity(shortcut_keys="^+l")
     time.sleep(1.0)
+    # Chuyển sang chế độ tự nhận: theo dõi chính phiên mới vừa tạo
+    set_follow_auto()
     try:
         shot = capture_screen_to_file()
         try:
             send_photo_to_telegram(
                 chat_id,
                 shot,
-                caption="➕ Đã bấm tạo phiên chat mới (Ctrl+Shift+L) trên Antigravity!",
+                caption="➕ Đã tạo phiên chat mới (Ctrl+Shift+L) — sẽ tự động theo dõi phiên này!",
             )
         finally:
             shot.unlink(missing_ok=True)
     except Exception:
         pass
-    return "Đã gửi lệnh tạo phiên chat mới trên Antigravity."
+    return "Đã tạo phiên chat mới trên Antigravity và chuyển theo dõi sang phiên mới."
 
 
 def send_text_to_telegram(chat_id: int, text: str) -> None:
@@ -303,33 +442,56 @@ def _is_main_conversation(log_path: Path) -> bool:
 
 
 class TranscriptWatcher:
-    """Theo dõi transcript.jsonl của Antigravity để đẩy câu trả lời mới về Telegram."""
+    """Theo dõi transcript.jsonl của Antigravity để đẩy câu trả lời mới về Telegram.
+
+    Chỉ gửi câu trả lời (source=MODEL, type=PLANNER_RESPONSE, status=DONE) của
+    ĐÚNG phiên chat đang được chọn theo dõi (active_conv_id). Các phiên khác
+    hoạt động song song tuyệt đối không bị đẩy về Telegram.
+    """
 
     def __init__(self, brain_dir: Path = ANTIGRAVITY_BRAIN_DIR):
         self._brain_dir = brain_dir
         self._offsets: dict[Path, int] = {}
         self._main_cache: dict[Path, bool] = {}
         self._initialized = False
+        self._last_state_key = "__unset__"
+        self._auto_conv = ""
 
-    def poll_new_replies(self) -> list[tuple[str, str]]:
+    def _candidate_files(self) -> list[Path]:
         if not self._brain_dir.exists():
             return []
-
-        now = time.time()
-        candidates = sorted(
+        return sorted(
             self._brain_dir.glob("*/.system_generated/logs/transcript.jsonl"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )[:10]
 
-        if not self._initialized:
-            for p in candidates:
-                try:
-                    self._offsets[p] = p.stat().st_size
-                except Exception:
-                    pass
-            self._initialized = True
+    def _snapshot_offsets(self, candidates: list[Path]) -> None:
+        for p in candidates:
+            try:
+                self._offsets[p] = p.stat().st_size
+            except Exception:
+                pass
+
+    def poll_new_replies(self) -> list[tuple[str, str]]:
+        candidates = self._candidate_files()
+        if not candidates:
             return []
+
+        state = _read_follow_state()
+        if not self._initialized:
+            self._snapshot_offsets(candidates)
+            self._initialized = True
+            self._last_state_key = state["active_conv_id"]
+            self._auto_conv = state["active_conv_id"]
+            return []
+
+        # Đổi phiên theo dõi -> reset offset để không bắn lại tin cũ của phiên mới chọn
+        if state["active_conv_id"] != self._last_state_key:
+            self._snapshot_offsets(candidates)
+            self._last_state_key = state["active_conv_id"]
+            if not state["auto"]:
+                self._auto_conv = state["active_conv_id"]
 
         replies: list[tuple[str, str]] = []
         for p in candidates:
@@ -337,13 +499,14 @@ class TranscriptWatcher:
                 st = p.stat()
             except Exception:
                 continue
-            if now - st.st_mtime > 300:
+            if time.time() - st.st_mtime > 900:
                 continue
 
-            if p not in self._main_cache:
-                self._main_cache[p] = _is_main_conversation(p)
-            if not self._main_cache[p]:
-                continue
+            if not self._main_cache.get(p):
+                if _is_main_conversation(p):
+                    self._main_cache[p] = True
+                else:
+                    continue
 
             prev_offset = self._offsets.get(p, 0)
             if st.st_size <= prev_offset:
@@ -357,7 +520,7 @@ class TranscriptWatcher:
             except Exception:
                 continue
 
-            conv_id = p.parent.parent.parent.name[:8]
+            conv_id = p.parent.parent.parent.name
             for raw_line in chunk.splitlines():
                 raw_line = raw_line.strip()
                 if not raw_line:
@@ -366,14 +529,28 @@ class TranscriptWatcher:
                     obj = json.loads(raw_line)
                 except Exception:
                     continue
+
+                mtype = obj.get("type", "")
+                content = str(obj.get("content") or "").strip()
+
+                if mtype == "USER_INPUT" and content and state["auto"]:
+                    # Chế độ tự nhận: bám theo phiên chat mới nhất vừa phát sinh USER_INPUT
+                    if conv_id != self._auto_conv:
+                        self._auto_conv = conv_id
+                        try:
+                            set_auto_follow_conv(conv_id)
+                        except Exception:
+                            pass
+
                 if (
                     obj.get("source") == "MODEL"
-                    and obj.get("type") == "PLANNER_RESPONSE"
+                    and mtype == "PLANNER_RESPONSE"
                     and obj.get("status") == "DONE"
+                    and content
                 ):
-                    content = str(obj.get("content") or "").strip()
-                    if content:
-                        replies.append((conv_id, content))
+                    target = self._auto_conv if state["auto"] else state["active_conv_id"]
+                    if target and conv_id == target:
+                        replies.append((conv_id[:8], content))
 
         return replies
 
@@ -389,15 +566,18 @@ class TranscriptWatcher:
             return
         user_ids = get_allowed_user_ids()
         recent_files = find_newly_modified_scratch_files(since_ts=prev_time - 2.0, limit=3)
+        files_sent = False
         for conv_id, content in replies:
             msg = f"🤖 Antigravity ({conv_id}) trả lời:\n\n{content}"
             for uid in user_ids:
                 try:
                     send_text_to_telegram(uid, msg)
-                    for fp in recent_files:
-                        send_document_to_telegram(
-                            uid, fp, caption=f"📎 File vừa tạo/sửa: {fp.name}"
-                        )
+                    if recent_files and not files_sent:
+                        for fp in recent_files:
+                            send_document_to_telegram(
+                                uid, fp, caption=f"📎 File vừa tạo/sửa: {fp.name}"
+                            )
+                        files_sent = True
                 except Exception:
                     pass
 

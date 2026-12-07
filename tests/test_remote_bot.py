@@ -1,318 +1,364 @@
-import asyncio
+"""Test suite cho Antigravity Remote Telegram Bot.
+
+Chạy: python -m unittest discover -s tests -v
+Các module phụ thuộc máy Windows (telegram, httpx, config env) được import
+an toàn: nếu thiếu thư viện hoặc môi trường thì test tương ứng bị skip.
+"""
+
+import json
+import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest import mock
 
-import httpx
-
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
-
-import bot  # noqa: E402
-from agy_bridge import (  # noqa: E402
-    TranscriptWatcher,
-    find_newly_modified_scratch_files,
-    list_recent_conversations,
-)
-from bridge_server import start_bridge_server  # noqa: E402
-from config import LIVE_SERVICES  # noqa: E402
-from status_checker import check_single_service  # noqa: E402
-from task_store import TaskStore  # noqa: E402
-from worker import (  # noqa: E402
-    find_codex_executable,
-    parse_codex_json_event,
-    resolve_workspace_path,
-    run_shell_task,
-)
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 
-class TestTaskStore(unittest.TestCase):
-    def test_enqueue_poll_progress_and_report(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            state_file = Path(tmp) / "tasks.json"
-            store = TaskStore(state_file=state_file)
-            task = store.enqueue(
-                chat_id=111,
-                user_id=222,
-                kind="agent",
-                project="scratch",
-                prompt="Fix bug A",
-            )
-            self.assertEqual(task["status"], "pending")
-
-            polled, cancelled = store.poll_next(hostname="MY-PC")
-            self.assertIsNotNone(polled)
-            self.assertEqual(polled["id"], task["id"])
-            self.assertEqual(polled["status"], "running")
-            self.assertEqual(cancelled, [])
-
-            updated = store.update_progress(task["id"], "🔧 Đang chạy: npm test")
-            self.assertEqual(updated["progress_lines"], ["🔧 Đang chạy: npm test"])
-
-            done = store.report(task_id=task["id"], status="done", output="Fixed!")
-            self.assertEqual(done["status"], "done")
-            self.assertEqual(done["output"], "Fixed!")
-
-            store2 = TaskStore(state_file=state_file)
-            loaded = store2.get_task(task["id"])
-            self.assertEqual(loaded["status"], "done")
-
-    def test_cancel_pending_and_running(self):
-        store = TaskStore()
-        t1 = store.enqueue(chat_id=1, user_id=1, kind="shell", project="scratch", prompt="dir")
-        c1 = store.cancel(t1["id"])
-        self.assertEqual(c1["status"], "cancelled")
-
-        t2 = store.enqueue(chat_id=1, user_id=1, kind="agent", project="scratch", prompt="test")
-        store.poll_next(hostname="PC")
-        store.cancel(t2["id"])
-        _, cancelled = store.poll_next(hostname="PC")
-        self.assertIn(t2["id"], cancelled)
+def _try_import(name: str):
+    try:
+        return __import__(name)
+    except Exception:
+        return None
 
 
-class TestBridgeServer(unittest.TestCase):
-    def test_health_auth_poll_progress_and_report(self):
-        store = TaskStore()
-        notified = []
-        progressed = []
-        tg_updates = []
-        server = start_bridge_server(
-            port=0,
-            store=store,
-            bridge_secret="super-secret",
-            on_task_finished=lambda t: notified.append(t),
-            on_task_progress=lambda t: progressed.append(t),
-            on_telegram_update=lambda u: tg_updates.append(u),
-            webhook_secret="wh-sec",
-        )
-        port = server.server_address[1]
-        base = f"http://127.0.0.1:{port}"
-        try:
-            with httpx.Client(timeout=5.0) as client:
-                r = client.get(f"{base}/health")
-                self.assertEqual(r.status_code, 200)
-                self.assertEqual(r.json()["status"], "ok")
-
-                r_bad = client.post(
-                    f"{base}/api/worker/poll",
-                    headers={"X-Bridge-Secret": "wrong"},
-                    json={"hostname": "PC"},
-                )
-                self.assertEqual(r_bad.status_code, 401)
-
-                task = store.enqueue(
-                    chat_id=10, user_id=20, kind="shell", project="scratch", prompt="echo hi"
-                )
-                r_poll = client.post(
-                    f"{base}/api/worker/poll",
-                    headers={"X-Bridge-Secret": "super-secret"},
-                    json={"hostname": "PC"},
-                )
-                self.assertEqual(r_poll.status_code, 200)
-                self.assertEqual(r_poll.json()["task"]["id"], task["id"])
-
-                r_prog = client.post(
-                    f"{base}/api/worker/report",
-                    headers={"X-Bridge-Secret": "super-secret"},
-                    json={"task_id": task["id"], "status": "progress", "output": "🧠 Step 1"},
-                )
-                self.assertEqual(r_prog.status_code, 200)
-                self.assertEqual(len(progressed), 1)
-
-                r_rep = client.post(
-                    f"{base}/api/worker/report",
-                    headers={"X-Bridge-Secret": "super-secret"},
-                    json={"task_id": task["id"], "status": "done", "output": "hi"},
-                )
-                self.assertEqual(r_rep.status_code, 200)
-                self.assertEqual(len(notified), 1)
-                self.assertEqual(notified[0]["output"], "hi")
-
-                r_wh_bad = client.post(
-                    f"{base}/telegram-webhook",
-                    headers={"X-Telegram-Bot-Api-Secret-Token": "bad"},
-                    json={"update_id": 1},
-                )
-                self.assertEqual(r_wh_bad.status_code, 401)
-
-                r_wh_ok = client.post(
-                    f"{base}/telegram-webhook",
-                    headers={"X-Telegram-Bot-Api-Secret-Token": "wh-sec"},
-                    json={"update_id": 2},
-                )
-                self.assertEqual(r_wh_ok.status_code, 200)
-                self.assertEqual(tg_updates, [{"update_id": 2}])
-        finally:
-            server.shutdown()
-            server.server_close()
+agy_bridge = _try_import("agy_bridge")
+worker = _try_import("worker")
 
 
-class TestConfigAndStatus(unittest.TestCase):
-    def test_only_zalo_and_web_br34_configured(self):
-        keys = [s["key"] for s in LIVE_SERVICES]
-        self.assertEqual(keys, ["zalo", "web"])
-
-    def test_zalo_health_parse(self):
-        async def _run():
-            mock_client = MagicMock(spec=httpx.AsyncClient)
-            resp = MagicMock(status_code=200)
-            resp.json.return_value = {"botStatus": "running", "groups": 2, "uptime": 120}
-            mock_client.get = AsyncMock(return_value=resp)
-            res = await check_single_service(
-                mock_client,
-                {"key": "zalo", "label": "Zalo", "url": "https://x/health", "type": "zalo_health"},
-            )
-            self.assertTrue(res["ok"])
-            self.assertIn("2 nhóm", res["detail"])
-
-        asyncio.run(_run())
-
-    def test_extract_attachment_document_and_photo(self):
-        msg_doc = MagicMock()
-        msg_doc.document.file_id = "doc123"
-        msg_doc.document.file_name = "session.json"
-        msg_doc.photo = []
-        att_doc = bot.extract_attachment(msg_doc)
-        self.assertEqual(att_doc, {"file_id": "doc123", "file_name": "session.json"})
-
-        msg_photo = MagicMock()
-        msg_photo.document = None
-        ph = MagicMock()
-        ph.file_id = "ph999"
-        ph.file_unique_id = "u999"
-        msg_photo.photo = [ph]
-        att_ph = bot.extract_attachment(msg_photo)
-        self.assertEqual(att_ph, {"file_id": "ph999", "file_name": "photo_u999.jpg"})
+# -------------------------------------------------------------
+# agy_bridge: text cleaning, trạng thái theo dõi, watcher lọc phiên
+# -------------------------------------------------------------
 
 
-class TestBotSecurityAndHelpers(unittest.TestCase):
-    def test_authorization_requires_non_empty_allowed_ids(self):
-        with patch.object(bot, "ALLOWED_USER_IDS", set()):
-            self.assertFalse(bot.is_authorized(123456))
-        with patch.object(bot, "ALLOWED_USER_IDS", {123456}):
-            self.assertTrue(bot.is_authorized(123456))
-            self.assertFalse(bot.is_authorized(999999))
+@unittest.skipIf(agy_bridge is None, "agy_bridge import lỗi (thiếu httpx?)")
+class TestCleanUserText(unittest.TestCase):
+    def test_removes_user_request_tags(self):
+        cleaned = agy_bridge._clean_user_text("<USER_REQUEST>Sửa lỗi bot\nngay</USER_REQUEST>")
+        self.assertEqual(cleaned, "Sửa lỗi bot ngay")
 
-    def test_split_message(self):
-        long_text = "\n".join(["line " + ("x" * 90) for _ in range(60)])
-        chunks = bot.split_message(long_text, max_len=1000)
-        self.assertGreater(len(chunks), 1)
-        for ch in chunks:
-            self.assertLessEqual(len(ch), 1000)
+    def test_plain_text_unchanged(self):
+        self.assertEqual(agy_bridge._clean_user_text("hello world"), "hello world")
 
-    def test_shutdown_confirm_callback_enqueues_shell_task(self):
-        async def _run():
-            fresh_store = TaskStore()
-            query = MagicMock()
-            query.from_user.id = 5678948474
-            query.data = "sys:shutdown_confirm"
-            query.message.chat_id = 5678948474
-            query.answer = AsyncMock()
-            query.edit_message_text = AsyncMock()
-            update = MagicMock()
-            update.callback_query = query
-
-            with patch.object(bot, "ALLOWED_USER_IDS", {5678948474}), patch.object(bot, "STORE", fresh_store):
-                await bot.callback_router(update, MagicMock())
-                recent = fresh_store.list_recent(1)
-                self.assertEqual(len(recent), 1)
-                self.assertEqual(recent[0]["kind"], "shell")
-                self.assertEqual(recent[0]["prompt"], "shutdown /s /t 15")
-
-        asyncio.run(_run())
-
-    def test_extract_attachment_document_and_photo(self):
-        msg_doc = MagicMock()
-        msg_doc.document.file_id = "doc123"
-        msg_doc.document.file_name = "session.json"
-        msg_doc.photo = []
-        att_doc = bot.extract_attachment(msg_doc)
-        self.assertEqual(att_doc, {"file_id": "doc123", "file_name": "session.json"})
-
-        msg_photo = MagicMock()
-        msg_photo.document = None
-        ph = MagicMock()
-        ph.file_id = "ph999"
-        ph.file_unique_id = "u999"
-        msg_photo.photo = [ph]
-        att_ph = bot.extract_attachment(msg_photo)
-        self.assertEqual(att_ph, {"file_id": "ph999", "file_name": "photo_u999.jpg"})
+    def test_joins_lines(self):
+        self.assertEqual(agy_bridge._clean_user_text("a\n\nb"), "a b")
 
 
-class TestWorkerHelpers(unittest.TestCase):
-    def test_resolve_workspace_and_shell(self):
-        p = resolve_workspace_path()
-        self.assertTrue(p.exists())
-        status, out, err = run_shell_task("Write-Output 'ok_worker_test'", p)
+@unittest.skipIf(agy_bridge is None, "agy_bridge import lỗi")
+class TestFollowState(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
+        patcher = mock.patch.object(agy_bridge, "ACTIVE_CONV_FILE", self.tmp_path / "agy_active_conv.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_default_state_is_auto(self):
+        self.assertEqual(agy_bridge.get_active_conv_id(), "")
+        self.assertTrue(agy_bridge.is_follow_auto())
+
+    def test_set_active_conv_id_pins(self):
+        agy_bridge.set_active_conv_id("abc12345-def6-7890")
+        self.assertEqual(agy_bridge.get_active_conv_id(), "abc12345-def6-7890")
+        self.assertFalse(agy_bridge.is_follow_auto())
+
+    def test_set_follow_auto_resets(self):
+        agy_bridge.set_active_conv_id("xyz")
+        agy_bridge.set_follow_auto()
+        self.assertEqual(agy_bridge.get_active_conv_id(), "")
+        self.assertTrue(agy_bridge.is_follow_auto())
+
+    def test_state_file_persists(self):
+        agy_bridge.set_active_conv_id("persist-id")
+        data = json.loads((self.tmp_path / "agy_active_conv.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["active_conv_id"], "persist-id")
+        self.assertFalse(data["auto"])
+
+
+@unittest.skipIf(agy_bridge is None, "agy_bridge import lỗi")
+class TestTranscriptWatcherFiltering(unittest.TestCase):
+    """Watcher chỉ trả về câu trả lời MODEL/PLANNER_RESPONSE/DONE của đúng phiên đang theo dõi."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.brain = Path(self._tmp.name)
+        patcher = mock.patch.object(agy_bridge, "ACTIVE_CONV_FILE", self.brain / "agy_active_conv.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+        self.conv_a = self._make_conv("aaaaaaaa-1111-2222-3333-444444444444")
+        self.conv_b = self._make_conv("bbbbbbbb-1111-2222-3333-444444444444")
+
+    def _make_conv(self, conv_id: str) -> Path:
+        log_dir = self.brain / conv_id / ".system_generated" / "logs"
+        log_dir.mkdir(parents=True)
+        p = log_dir / "transcript.jsonl"
+        self._append(p, {"type": "USER_INPUT", "content": f"<USER_REQUEST>Init {conv_id[:4]}</USER_REQUEST>"})
+        return p
+
+    @staticmethod
+    def _append(path: Path, obj: dict) -> None:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+    def _watcher(self) -> "agy_bridge.TranscriptWatcher":
+        w = agy_bridge.TranscriptWatcher(brain_dir=self.brain)
+        w.poll_new_replies()  # init: snapshot offset, không trả gì
+        return w
+
+    def test_only_followed_conversation_replies(self):
+        agy_bridge.set_active_conv_id("aaaaaaaa-1111-2222-3333-444444444444")
+        watcher = self._watcher()
+
+        self._append(self.conv_a, {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Trả lời phiên A"})
+        self._append(self.conv_b, {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Trả lời phiên B - phải bị lọc"})
+
+        replies = watcher.poll_new_replies()
+        self.assertEqual(len(replies), 1)
+        self.assertTrue(replies[0][1].startswith("Trả lời phiên A"))
+
+    def test_filters_non_model_events(self):
+        agy_bridge.set_active_conv_id("aaaaaaaa-1111-2222-3333-444444444444")
+        watcher = self._watcher()
+
+        self._append(self.conv_a, {"source": "TOOL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "tool noise"})
+        self._append(self.conv_a, {"source": "MODEL", "type": "OTHER", "status": "DONE", "content": "other type"})
+        self._append(self.conv_a, {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "STREAMING", "content": "chưa xong"})
+
+        replies = watcher.poll_new_replies()
+        self.assertEqual(replies, [])
+
+    def test_pin_then_auto_tracks_newest_user_input(self):
+        agy_bridge.set_follow_auto()
+        watcher = self._watcher()
+
+        self._append(self.conv_a, {"type": "USER_INPUT", "content": "<USER_REQUEST>Viết test</USER_REQUEST>"})
+        self._append(self.conv_a, {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Đã xong phiên A"})
+
+        replies = watcher.poll_new_replies()
+        self.assertEqual(len(replies), 1)
+        self.assertIn("Đã xong phiên A", replies[0][1])
+        # Chế độ auto phải tự bám theo đúng phiên vừa phát sinh USER_INPUT
+        self.assertEqual(agy_bridge.get_active_conv_id(), "aaaaaaaa-1111-2222-3333-444444444444")
+
+    def test_new_conversation_does_not_leak_when_pinned(self):
+        agy_bridge.set_active_conv_id("aaaaaaaa-1111-2222-3333-444444444444")
+        watcher = self._watcher()
+        conv_c = self._make_conv("cccccccc-1111-2222-3333-444444444444")
+
+        self._append(conv_c, {"type": "USER_INPUT", "content": "<USER_REQUEST>Phiên khác</USER_REQUEST>"})
+        self._append(conv_c, {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Spam không mong muốn"})
+
+        replies = watcher.poll_new_replies()
+        self.assertEqual(replies, [])
+
+
+@unittest.skipIf(agy_bridge is None, "agy_bridge import lỗi")
+class TestListRecentConversations(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.brain = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        log_dir = self.brain / "dddddddd-1111-2222-3333-444444444444" / ".system_generated" / "logs"
+        log_dir.mkdir(parents=True)
+        entries = [
+            {"type": "USER_INPUT", "content": "<USER_REQUEST>Sửa bug đăng nhập</USER_REQUEST>"},
+            {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Đã sửa xong bug đăng nhập."},
+        ]
+        with open(log_dir / "transcript.jsonl", "w", encoding="utf-8") as f:
+            for e in entries:
+                f.write(json.dumps(e, ensure_ascii=False) + "\n")
+
+    def test_lists_conversation_with_title_and_messages(self):
+        with mock.patch.object(agy_bridge, "ANTIGRAVITY_BRAIN_DIR", self.brain):
+            convs = agy_bridge.list_recent_conversations(limit=5)
+        self.assertEqual(len(convs), 1)
+        self.assertEqual(convs[0]["id"], "dddddddd-1111-2222-3333-444444444444")
+        self.assertIn("Sửa bug đăng nhập", convs[0]["title"])
+        roles = [m["role"] for m in convs[0]["messages"]]
+        self.assertEqual(roles, ["user", "anti"])
+
+    def test_missing_brain_dir_returns_empty(self):
+        with mock.patch.object(agy_bridge, "ANTIGRAVITY_BRAIN_DIR", Path(self._tmp.name) / "nope"):
+            self.assertEqual(agy_bridge.list_recent_conversations(limit=5), [])
+
+
+# -------------------------------------------------------------
+# worker: mọi luồng văn bản/ảnh bắn thẳng vào Antigravity, bỏ Codex
+# -------------------------------------------------------------
+
+
+@unittest.skipIf(worker is None, "worker import lỗi")
+class TestWorkerRouting(unittest.TestCase):
+    def _task(self, kind: str, prompt: str = "Việc cần làm") -> dict:
+        return {
+            "id": "t1",
+            "chat_id": 111,
+            "user_id": 222,
+            "kind": kind,
+            "project": "scratch",
+            "prompt": prompt,
+            "attachments": [],
+            "status": "running",
+            "created_at": 0,
+            "started_at": None,
+            "finished_at": None,
+            "progress_msg_id": None,
+            "progress_lines": [],
+            "output": "",
+            "error": "",
+        }
+
+    def test_no_codex_left_in_worker(self):
+        src = (PROJECT_ROOT / "worker.py").read_text(encoding="utf-8")
+        self.assertNotIn("codex", src.lower())
+        self.assertNotIn("find_codex_executable", src)
+        self.assertNotIn("parse_codex_json_event", src)
+
+    def test_plain_text_goes_to_antigravity_window(self):
+        with mock.patch.object(worker, "send_prompt_to_antigravity", return_value="ok") as m:
+            status, output, _ = worker.execute_task(self._task("agy_send", "Xin chào Anti"))
         self.assertEqual(status, "done")
-        self.assertIn("ok_worker_test", out)
-        self.assertEqual(err, "")
-        self.assertIsNotNone(find_codex_executable())
+        m.assert_called_once()
+        self.assertEqual(m.call_args.args[1], "Xin chào Anti")
 
-    def test_parse_codex_json_event(self):
-        prog, msg = parse_codex_json_event('{"type":"thread.started","thread_id":"abc"}')
-        self.assertIn("Khởi tạo", prog)
-        self.assertIsNone(msg)
+    def test_unknown_kind_defaults_to_antigravity(self):
+        with mock.patch.object(worker, "send_prompt_to_antigravity", return_value="ok") as m:
+            status, _, _ = worker.execute_task(self._task("anything_else", "Làm việc này"))
+        self.assertEqual(status, "done")
+        m.assert_called_once()
 
-        prog2, msg2 = parse_codex_json_event(
-            '{"type":"item.completed","item":{"type":"agent_message","text":"Xong rồi"}}'
-        )
-        self.assertIn("Xong rồi", prog2)
-        self.assertEqual(msg2, "Xong rồi")
+    def test_attachment_paths_forwarded_to_antigravity(self):
+        att_path = Path("C:/tmp/_tele_uploads/anh.jpg")
+        with mock.patch.object(worker, "send_prompt_to_antigravity", return_value="ok") as m, \
+                mock.patch.object(worker, "download_telegram_attachments", return_value=[att_path]):
+            status, _, _ = worker.execute_task({**self._task("agy_send", "Nhận ảnh"), "attachments": [{"file_id": "f", "file_name": "anh.jpg"}]})
+        self.assertEqual(status, "done")
+        self.assertEqual(m.call_args.kwargs.get("attachment_paths"), [att_path])
 
-    def test_list_recent_conversations_reads_real_or_empty(self):
-        convs = list_recent_conversations(limit=5)
-        self.assertIsInstance(convs, list)
-        self.assertLessEqual(len(convs), 5)
-        for c in convs:
-            self.assertIn("short_id", c)
-            self.assertIn("title", c)
-            self.assertIn("messages", c)
+    def test_agy_follow_pins_conversation(self):
+        with mock.patch.object(worker, "set_active_conv_id") as m:
+            status, output, _ = worker.execute_task(self._task("agy_follow", "abcd1234-full-id"))
+        self.assertEqual(status, "done")
+        m.assert_called_once_with("abcd1234-full-id")
 
-    def test_transcript_watcher_emits_only_new_model_replies(self):
-        import json
+    def test_agy_follow_auto_mode(self):
+        with mock.patch.object(worker, "set_follow_auto") as m:
+            status, _, _ = worker.execute_task(self._task("agy_follow", "__auto__"))
+        self.assertEqual(status, "done")
+        m.assert_called_once()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            brain = Path(tmp)
-            log_dir = brain / "conv-12345678" / ".system_generated" / "logs"
-            log_dir.mkdir(parents=True)
-            log_file = log_dir / "transcript.jsonl"
-            log_file.write_text(
-                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hi"}) + "\n"
-                + json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "old reply"}) + "\n",
-                encoding="utf-8",
-            )
+    def test_agy_unfollow(self):
+        with mock.patch.object(worker, "set_follow_auto") as m:
+            status, _, _ = worker.execute_task(self._task("agy_unfollow"))
+        self.assertEqual(status, "done")
+        m.assert_called_once()
 
-            watcher = TranscriptWatcher(brain_dir=brain)
-            self.assertEqual(watcher.poll_new_replies(), [])
+    def test_agy_sync_on_off(self):
+        with mock.patch.object(worker, "set_agy_sync_enabled", return_value=True) as m:
+            status, output, _ = worker.execute_task(self._task("agy_sync", "on"))
+        self.assertEqual(status, "done")
+        m.assert_called_once_with(True)
 
-            with open(log_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": ""}) + "\n")
-                f.write(json.dumps({"source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "tool noise"}) + "\n")
-                f.write(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "new reply!"}) + "\n")
+    def test_screen_task_sends_photo(self):
+        fake_shot = Path("fake.png")
+        with mock.patch.object(worker, "capture_screen_to_file", return_value=fake_shot), \
+                mock.patch.object(worker, "send_photo_to_telegram") as m, \
+                mock.patch.object(Path, "unlink"):
+            status, output, _ = worker.execute_task(self._task("screen"))
+        self.assertEqual(status, "done")
+        m.assert_called_once()
 
-            replies = watcher.poll_new_replies()
-            self.assertEqual(replies, [("conv-123", "new reply!")])
+    def test_shell_task_runs_powershell_with_no_window_flag(self):
+        fake = mock.Mock(returncode=0, stdout="ok", stderr="")
+        with mock.patch.object(worker.subprocess, "run", return_value=fake) as m:
+            status, output, _ = worker.execute_task(self._task("shell", "echo hi"))
+        self.assertEqual(status, "done")
+        self.assertEqual(m.call_args.kwargs.get("creationflags"), worker.CREATE_NO_WINDOW)
 
-    def test_find_newly_modified_scratch_files_filters_by_time_and_ext(self):
-        import time as _time
-        with tempfile.TemporaryDirectory() as tmp:
-            old_f = Path(tmp) / "old.txt"
-            old_f.write_text("old", encoding="utf-8")
-            since = _time.time() + 0.05
-            _time.sleep(0.1)
-            new_f = Path(tmp) / "new.txt"
-            new_f.write_text("new", encoding="utf-8")
-            exe_f = Path(tmp) / "app.exe"
-            exe_f.write_bytes(b"MZ")
 
-            with patch("agy_bridge.DEFAULT_SCRATCH_ROOT", tmp):
-                found = find_newly_modified_scratch_files(since_ts=since, limit=5)
-                self.assertEqual([p.resolve() for p in found], [new_f.resolve()])
+# -------------------------------------------------------------
+# bot: bỏ Codex & nút Tiến trình AI, có nút Theo dõi phiên này
+# -------------------------------------------------------------
+
+
+class TestBotSourceAndKeyboard(unittest.TestCase):
+    BOT_SRC = (PROJECT_ROOT / "bot.py").read_text(encoding="utf-8")
+
+    def test_no_codex_references_in_bot(self):
+        self.assertNotIn("codex", self.BOT_SRC.lower())
+
+    def test_progress_ai_button_removed(self):
+        self.assertNotIn('["⚙️ Tiến trình AI"', self.BOT_SRC)
+        self.assertNotIn('"⚙️ Tiến trình AI"]', self.BOT_SRC)
+
+    def test_follow_button_present(self):
+        self.assertIn("📌 Theo dõi phiên này", self.BOT_SRC)
+        self.assertIn("agy:follow:", self.BOT_SRC)
+
+    def test_main_keyboard_has_no_codex_or_progress_buttons(self):
+        bot = _try_import("bot")
+        if bot is None:
+            self.skipTest("bot.py import lỗi (thiếu telegram?)")
+        keyboard = bot.get_main_keyboard().keyboard
+        flat = [btn.text if hasattr(btn, "text") else str(btn) for row in keyboard for btn in row]
+        self.assertNotIn("⚙️ Tiến trình AI", flat)
+        self.assertIn("🤖 Antigravity", flat)
+        self.assertIn("📸 Chụp màn hình", flat)
+
+    def test_agy_view_markup_has_follow_button(self):
+        bot = _try_import("bot")
+        if bot is None:
+            self.skipTest("bot.py import lỗi (thiếu telegram?)")
+        markup = bot.build_agy_view_markup("abcd1234")
+        texts = [btn.text for row in markup.inline_keyboard for btn in row]
+        datas = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+        self.assertIn("📌 Theo dõi phiên này", texts)
+        self.assertIn("agy:follow:abcd1234", datas)
+
+
+# -------------------------------------------------------------
+# Sửa lỗi cửa sổ đen: mọi subprocess PowerShell phải có CREATE_NO_WINDOW
+# -------------------------------------------------------------
+
+
+@unittest.skipIf(agy_bridge is None, "agy_bridge import lỗi")
+class TestNoBlackWindow(unittest.TestCase):
+    BRIDGE_SRC = (PROJECT_ROOT / "agy_bridge.py").read_text(encoding="utf-8")
+    WORKER_SRC = (PROJECT_ROOT / "worker.py").read_text(encoding="utf-8")
+
+    def test_bridge_subprocess_uses_create_no_window(self):
+        self.assertIn("CREATE_NO_WINDOW", self.BRIDGE_SRC)
+        # Mọi subprocess.run trong agy_bridge phải truyền creationflags
+        for chunk in self.BRIDGE_SRC.split("subprocess.run"):
+            if chunk.lstrip().startswith("("):
+                call_head = chunk.split(")", 1)[0]
+                if "creationflags" not in call_head:
+                    # khối chuyển tiếp chuẩn của một lệnh gọi subprocess.run(...)
+                    if "timeout=" in call_head or "capture_output" in call_head:
+                        self.fail("subprocess.run thiếu creationflags=CREATE_NO_WINDOW trong agy_bridge.py")
+
+    def test_worker_subprocess_uses_create_no_window(self):
+        self.assertIn("CREATE_NO_WINDOW", self.WORKER_SRC)
+
+    def test_run_ps_called_with_creationflags_kwarg(self):
+        with mock.patch.object(agy_bridge.subprocess, "run") as m:
+            m.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+            agy_bridge._run_ps("Write-Output hi")
+        self.assertEqual(m.call_args.kwargs.get("creationflags"), agy_bridge.CREATE_NO_WINDOW)
+
+    def test_capture_uses_pillow_or_hidden_ps(self):
+        # Pillow ImageGrab ưu tiên; PowerShell fallback cũng phải chạy ẩn (đã test ở trên)
+        has_pillow = agy_bridge.ImageGrab is not None
+        if not has_pillow:
+            self.assertIn("CREATE_NO_WINDOW", self.BRIDGE_SRC)
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()

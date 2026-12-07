@@ -76,6 +76,7 @@ LEGACY_BUTTON_TEXTS = {
     "🚪 Đăng xuất",
     "🔄 Đánh thức Services",
     "❓ Hướng dẫn",
+    "⚙️ Tiến trình AI",
 }
 
 
@@ -106,8 +107,8 @@ def split_message(text: str, max_len: int = 3800) -> list[str]:
 def get_main_keyboard() -> ReplyKeyboardMarkup:
     keyboard = [
         ["🤖 Antigravity", "📊 Trạng thái Live"],
-        ["📥 Lấy File về Tele", "⚙️ Tiến trình AI"],
-        ["📸 Chụp màn hình", "💻 Hệ thống"],
+        ["📥 Lấy File về Tele", "📸 Chụp màn hình"],
+        ["💻 Hệ thống"],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
@@ -140,6 +141,22 @@ def build_files_menu_markup(files: list[dict]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
+def build_agy_view_markup(short_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "📌 Theo dõi phiên này", callback_data=f"agy:follow:{short_id}"
+                )
+            ],
+            [
+                InlineKeyboardButton("⬅️ Quay lại 5 phiên", callback_data="agy:list"),
+                InlineKeyboardButton("➕ Tạo phiên chat New", callback_data="agy:new"),
+            ],
+        ]
+    )
+
+
 def build_agy_menu_markup(sessions: list[dict]) -> InlineKeyboardMarkup:
     buttons = []
     for s in sessions[:5]:
@@ -151,8 +168,10 @@ def build_agy_menu_markup(sessions: list[dict]) -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton("➕ Phiên New", callback_data="agy:new"),
             InlineKeyboardButton("✍️ Nhắn vào Anti", callback_data="agy:prompt"),
-            InlineKeyboardButton("📸 Chụp Anti", callback_data="agy:screen"),
         ]
+    )
+    buttons.append(
+        [InlineKeyboardButton("📸 Chụp Anti", callback_data="agy:screen")]
     )
     return InlineKeyboardMarkup(buttons)
 
@@ -182,9 +201,9 @@ def format_progress_text(task: dict) -> str:
         f"Yêu cầu: {task['prompt'][:160]}\n"
     )
     if not lines:
-        return header + "\n📌 Tiến trình Antigravity:\n• Đang khởi động..."
+        return header + "\n📌 Đang xử lý...\n• Đang khởi động..."
     recent = "\n".join(f"• {ln}" for ln in lines[-10:])
-    return f"{header}\n📌 Tiến trình Antigravity:\n{recent}"
+    return f"{header}\n📌 Đang xử lý:\n{recent}"
 
 
 async def update_progress_message(task: dict) -> None:
@@ -228,7 +247,7 @@ async def send_task_result(task: dict) -> None:
         _agy_sessions_cache[chat_id] = sessions
         text = (
             "🤖 ANTIGRAVITY — 5 PHIÊN CHAT GẦN NHẤT\n"
-            "Bấm vào từng phiên để xem vài tin nhắn gần nhất, hoặc tạo phiên New:"
+            "Bấm vào từng phiên để xem nội dung & 📌 Theo dõi phiên đó:"
             if sessions
             else "🤖 Chưa tìm thấy lịch sử phiên chat Antigravity nào."
         )
@@ -319,9 +338,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "🤖 ANTIGRAVITY REMOTE CONTROL\n\n"
         f"• Máy Windows Worker: {w_state}\n\n"
         "Cách dùng nhanh:\n"
-        "• Nhắn thẳng yêu cầu bất kỳ → giao cho Antigravity xử lý code (tự cập nhật tiến trình live).\n"
+        "• Nhắn thẳng yêu cầu bất kỳ → bắn thẳng vào cửa sổ Antigravity IDE đang mở.\n"
+        "• Nút 🤖 Antigravity → xem 5 phiên chat gần nhất, 📌 theo dõi phiên để nhận câu trả lời về Telegram.\n"
         "• /status → check live Bot Zalo (TK2), Web BR-34 & máy Windows.\n"
-        "• /progress → xem tiến trình Antigravity đang chạy đến đâu.\n"
         "• /cmd <lệnh> → chạy lệnh PowerShell trên máy Windows.\n"
         "• /shutdown → tắt máy tính từ xa (có xác nhận)."
     )
@@ -337,14 +356,14 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "1. Giám sát dịch vụ (24/7 trên Render):\n"
         "• /status — Check live Bot Zalo (Render TK2), Web BR-34 & Worker\n"
         "• /wake — Gọi đánh thức Bot Zalo & Web BR-34\n\n"
-        "2. Giao việc cho Antigravity & Theo dõi tiến trình:\n"
-        "• Nhắn tin bất kỳ hoặc /do <yêu cầu> — Giao việc AI chạy ngầm (tiến trình live)\n"
-        "• /agy <yêu cầu> — Bắn thẳng vào cửa sổ Antigravity đang mở + chụp ảnh\n"
-        "• Nút 🤖 Antigravity (hoặc /anti) — Xem 5 lịch sử chat gần nhất & tạo phiên New\n"
+        "2. Làm việc với Antigravity IDE (máy Windows):\n"
+        "• Nhắn tin bất kỳ hoặc gửi ảnh/file (kèm caption) — bắn THẲNG vào cửa sổ Antigravity đang mở\n"
+        "• Nút 🤖 Antigravity (hoặc /anti) — Xem 5 phiên chat gần nhất\n"
+        "• Trong từng phiên: bấm 📌 Theo dõi phiên này → CHỈ câu trả lời của phiên đó được đẩy về Telegram\n"
+        "• ➕ Phiên New — Tạo phiên mới và tự động theo dõi phiên đó\n"
         "• /agysync [on|off] — Bật/tắt tự đẩy câu trả lời Antigravity về Telegram\n"
         "• /getfile <đường_dẫn> — Tải file từ máy Windows về Telegram\n"
         "• /screen — Chụp ảnh màn hình máy Windows gửi về Telegram\n"
-        "• /progress — Xem chi tiết tiến trình task đang chạy\n"
         "• /cmd <lệnh> — Chạy lệnh PowerShell trực tiếp (vd: /cmd git status)\n\n"
         "3. Điều khiển máy & Hàng đợi:\n"
         "• /tasks — Xem 10 task gần nhất\n"
@@ -402,45 +421,6 @@ async def wake_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await wait_msg.edit_text("\n".join(lines))
 
 
-async def progress_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update.effective_user.id):
-        return await deny_unauthorized(update)
-
-    tasks = STORE.list_recent(10)
-    running = [t for t in tasks if t["status"] == "running"]
-    pending_or_running = [t for t in tasks if t["status"] in ("pending", "running")]
-    markup = (
-        InlineKeyboardMarkup(
-            [[InlineKeyboardButton("🛑 Hủy task đang chờ/chạy", callback_data="task:cancel_menu")]]
-        )
-        if pending_or_running
-        else None
-    )
-
-    if running:
-        blocks = [format_progress_text(t) for t in running]
-        await update.message.reply_text("\n\n".join(blocks)[:4000], reply_markup=markup)
-        return
-
-    if not tasks:
-        await update.message.reply_text(
-            "📭 Hiện không có task nào đang chạy hoặc đã chạy.",
-            reply_markup=get_main_keyboard(),
-        )
-        return
-
-    latest = tasks[0]
-    lines = latest.get("progress_lines") or []
-    hist = "\n".join(f"• {ln}" for ln in lines[-8:]) if lines else "(Không có log bước)"
-    await update.message.reply_text(
-        f"ℹ️ Không có task nào đang chạy.\n"
-        f"Task gần nhất #{latest['id']} [{latest['status']}]:\n"
-        f"Yêu cầu: {latest['prompt'][:140]}\n\n"
-        f"📌 Các bước đã làm:\n{hist}",
-        reply_markup=markup or get_main_keyboard(),
-    )
-
-
 async def files_menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
@@ -478,7 +458,7 @@ async def legacy_button_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return await deny_unauthorized(update)
     _pending_input_mode.pop(update.effective_chat.id, None)
     await update.message.reply_text(
-        "🔄 Đã xóa bàn phím cũ và cập nhật menu 6 nút mới cho sếp!",
+        "🔄 Nút này đã được bỏ — đã cập nhật menu nút bấm mới cho sếp!",
         reply_markup=get_main_keyboard(),
     )
 
@@ -512,10 +492,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         await query.edit_message_text(
             "📖 HƯỚNG DẪN NHANH\n"
-            "• 🤖 Antigravity: xem 5 phiên chat gần nhất, tạo phiên New, nhắn thẳng vào Anti.\n"
+            "• 🤖 Antigravity: xem 5 phiên chat gần nhất, 📌 theo dõi phiên, nhắn thẳng vào Anti.\n"
             "• 📊 Trạng thái Live: check Bot Zalo TK2, Web BR-34 & máy Windows.\n"
             "• 📸 Chụp màn hình: xem màn hình máy Windows ngay lập tức.\n"
-            "• Nhắn chữ bất kỳ / gửi ảnh-file: giao việc cho AI chạy ngầm.\n"
+            "• Nhắn chữ bất kỳ / gửi ảnh-file: bắn thẳng vào cửa sổ Antigravity.\n"
             "• /cmd <lệnh>: chạy PowerShell trên máy.",
             reply_markup=build_system_menu_markup(),
         )
@@ -595,15 +575,29 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             for m in msgs:
                 prefix = "👤 Bạn" if m.get("role") == "user" else "🤖 Anti"
                 lines.append(f"{prefix}: {m.get('text', '')}")
-        markup = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("⬅️ Quay lại 5 phiên", callback_data="agy:list"),
-                    InlineKeyboardButton("➕ Tạo phiên chat New", callback_data="agy:new"),
-                ]
-            ]
-        )
+        markup = build_agy_view_markup(short_id)
         await query.edit_message_text("\n".join(lines)[:4000], reply_markup=markup)
+    elif data.startswith("agy:follow:"):
+        short_id = data.split(":", 2)[2]
+        chat_id = query.message.chat_id
+        sessions = _agy_sessions_cache.get(chat_id, [])
+        found = next((s for s in sessions if s.get("short_id") == short_id), None)
+        if not found:
+            await query.answer("Không tìm thấy phiên (hãy tải lại danh sách)", show_alert=True)
+            return
+        full_id = str(found.get("id") or short_id)
+        task = STORE.enqueue(
+            chat_id=chat_id,
+            user_id=query.from_user.id,
+            kind="agy_follow",
+            project="scratch",
+            prompt=full_id,
+        )
+        await query.answer("Đã ghim theo dõi phiên này!")
+        await query.edit_message_text(
+            f"📌 Đã gửi lệnh THEO DÕI phiên `{short_id}` (Task #{task['id']}).\n"
+            f"Chỉ câu trả lời của phiên này được đẩy về Telegram — các phiên khác không gây loạn."
+        )
     elif data == "agy:list":
         chat_id = query.message.chat_id
         sessions = _agy_sessions_cache.get(chat_id, [])
@@ -611,7 +605,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if sessions:
             await query.edit_message_text(
                 "🤖 ANTIGRAVITY — 5 PHIÊN CHAT GẦN NHẤT\n"
-                "Bấm vào từng phiên để xem vài tin nhắn gần nhất, hoặc tạo phiên New:",
+                "Bấm vào từng phiên để xem nội dung & 📌 Theo dõi phiên đó:",
                 reply_markup=build_agy_menu_markup(sessions),
             )
         else:
@@ -635,7 +629,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer("Đã gửi lệnh tạo phiên chat New!")
         await query.edit_message_text(
             f"➕ Đã gửi lệnh tạo phiên chat mới (Task #{task['id']}).\n"
-            f"Worker sẽ mở phiên mới trên Antigravity và chụp màn hình gửi về đây!"
+            f"Worker sẽ mở phiên mới trên Antigravity và TỰ ĐỘNG theo dõi phiên này — "
+            f"câu trả lời đầu tiên sẽ được đẩy về đây!"
         )
     elif data == "sys:shell_ask":
         _pending_input_mode[query.message.chat_id] = "shell"
@@ -746,7 +741,7 @@ async def enqueue_and_reply(
     )
     worker = STORE.get_worker_status()
     if worker["online"]:
-        note = "⏳ Máy Windows đang Online — sẽ nhận và cập nhật tiến trình tại đây!"
+        note = "⏳ Máy Windows đang Online — sẽ bắn vào Antigravity và cập nhật tại đây!"
     else:
         note = "📥 Máy Windows đang Offline — đã xếp hàng, bật máy lên là tự làm ngay!"
 
@@ -757,13 +752,6 @@ async def enqueue_and_reply(
         f"{note}"
     )
     STORE.set_progress_msg_id(task["id"], sent.message_id)
-
-
-async def do_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update.effective_user.id):
-        return await deny_unauthorized(update)
-    prompt = " ".join(context.args) if context.args else ""
-    await enqueue_and_reply(update, kind="agent", prompt=prompt)
 
 
 async def open_agy_menu(update: Update) -> None:
@@ -913,16 +901,14 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     text = (update.message.text or "").strip()
     chat_id = update.effective_chat.id
     mode = _pending_input_mode.pop(chat_id, None)
-    if mode == "agy":
-        await enqueue_and_reply(update, kind="agy_send", prompt=text)
-        return
     if mode == "shell":
         await enqueue_and_reply(update, kind="shell", prompt=text)
         return
     if mode == "getfile":
         await enqueue_and_reply(update, kind="getfile", prompt=text)
         return
-    await enqueue_and_reply(update, kind="agent", prompt=text)
+    # Mặc định (kể cả chế độ nhập "agy"): bắn thẳng vào cửa sổ Antigravity IDE
+    await enqueue_and_reply(update, kind="agy_send", prompt=text)
 
 
 def extract_attachment(message) -> Optional[dict[str, str]]:
@@ -969,9 +955,10 @@ async def file_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 
     caption = (update.message.caption or "").strip()
     if caption:
+        # Ảnh/file kèm caption: tải về _tele_uploads rồi gửi đường dẫn + caption thẳng vào ô chat Antigravity
         await enqueue_and_reply(
             update,
-            kind="agent",
+            kind="agy_send",
             prompt=caption,
             attachments=[attachment],
         )
@@ -996,7 +983,8 @@ async def post_init_callback(app: Application) -> None:
         try:
             await app.bot.send_message(
                 chat_id=uid,
-                text="🔄 Bot đã cập nhật bàn phím 6 nút mới (đã bỏ nút Hủy thao tác cũ)!",
+                text="🔄 Bot đã cập nhật menu mới: bỏ chế độ chạy ngầm, mọi tin nhắn bắn THẲNG vào Antigravity IDE!\n"
+                     "Vào 🤖 Antigravity → chọn phiên → 📌 Theo dõi phiên này để nhận câu trả lời về Telegram.",
                 reply_markup=get_main_keyboard(),
             )
         except Exception as exc:
@@ -1015,13 +1003,11 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("wake", wake_command))
-    app.add_handler(CommandHandler("progress", progress_command))
     app.add_handler(CommandHandler("agy", agy_command))
     app.add_handler(CommandHandler("anti", anti_menu_command))
     app.add_handler(CommandHandler("agysync", agysync_command))
     app.add_handler(CommandHandler("getfile", getfile_command))
     app.add_handler(CommandHandler("screen", screen_command))
-    app.add_handler(CommandHandler("do", do_command))
     app.add_handler(CommandHandler("cmd", cmd_command))
     app.add_handler(CommandHandler("tasks", tasks_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
@@ -1034,12 +1020,10 @@ def build_application() -> Application:
     app.add_handler(MessageHandler(filters.Regex("^🤖 Antigravity$"), anti_menu_command))
     app.add_handler(MessageHandler(filters.Regex("^📊 Trạng thái Live$"), status_command))
     app.add_handler(MessageHandler(filters.Regex("^📥 Lấy File về Tele$"), files_menu_command))
-    app.add_handler(MessageHandler(filters.Regex("^⚙️ Tiến trình AI$"), progress_command))
     app.add_handler(MessageHandler(filters.Regex("^📸 Chụp màn hình$"), screen_command))
     app.add_handler(MessageHandler(filters.Regex("^💻 Hệ thống$"), system_menu_command))
-    app.add_handler(MessageHandler(filters.Regex("^📋 Danh sách Task$"), tasks_command))
 
-    # Chặn các nút bấm cũ từ bàn phím Locket trước đây để không bị đẩy nhầm vào AI
+    # Chặn các nút bấm cũ (kể cả ⚙️ Tiến trình AI đã bỏ) để không bị đẩy nhầm vào AI
     app.add_handler(MessageHandler(filters.Text(LEGACY_BUTTON_TEXTS), legacy_button_handler))
 
     app.add_handler(

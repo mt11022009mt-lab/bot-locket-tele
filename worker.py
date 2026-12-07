@@ -1,11 +1,8 @@
 import json
 import logging
-import os
-import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -16,16 +13,16 @@ from agy_bridge import (
     TranscriptWatcher,
     capture_screen_to_file,
     create_new_antigravity_chat,
-    is_agy_sync_enabled,
     list_recent_conversations,
     list_recent_scratch_files,
     send_document_to_telegram,
     send_photo_to_telegram,
     send_prompt_to_antigravity,
+    set_active_conv_id,
     set_agy_sync_enabled,
+    set_follow_auto,
 )
 from config import (
-    AGENT_TIMEOUT_SECONDS,
     BASE_DIR,
     DEFAULT_SCRATCH_ROOT,
     RENDER_URL,
@@ -55,81 +52,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger("AntigravityWorker")
 
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 def resolve_workspace_path() -> Path:
     p = Path(DEFAULT_SCRATCH_ROOT)
     return p if p.exists() else BASE_DIR
-
-
-def find_codex_executable() -> Optional[str]:
-    for candidate in ("codex.cmd", "codex.exe", "codex"):
-        found = shutil.which(candidate)
-        if found:
-            return found
-    npm_codex = Path(os.environ.get("APPDATA", "")) / "npm" / "codex.cmd"
-    if npm_codex.exists():
-        return str(npm_codex)
-    return None
-
-
-def parse_codex_json_event(line: str) -> tuple[Optional[str], Optional[str]]:
-    """
-    Parse một dòng JSONL từ `codex exec --json`.
-    Trả về (progress_text, final_agent_message).
-    """
-    stripped = line.strip()
-    if not stripped.startswith("{"):
-        return None, None
-    try:
-        evt = json.loads(stripped)
-    except Exception:
-        return None, None
-
-    etype = evt.get("type", "")
-    if etype == "thread.started":
-        return "🚀 Khởi tạo phiên Antigravity AI", None
-    if etype == "turn.started":
-        return "🧠 Đang phân tích yêu cầu...", None
-    if etype == "turn.completed":
-        return "✅ Đã xử lý xong", None
-
-    item = evt.get("item") or {}
-    itype = item.get("type", "")
-
-    if etype == "item.started":
-        if itype == "command_execution":
-            cmd = str(item.get("command") or "").strip()
-            return f"🔧 Đang chạy: {cmd[:80]}", None
-        if itype == "mcp_tool_call":
-            tool = str(item.get("tool") or item.get("name") or "tool")
-            return f"🔌 Gọi tool: {tool[:60]}", None
-        if itype == "reasoning":
-            return "🧠 Đang suy luận...", None
-
-    if etype == "item.completed":
-        if itype == "file_change":
-            changes = item.get("changes") or []
-            if changes and isinstance(changes, list):
-                paths = ", ".join(str(c.get("path", "")) for c in changes[:3])
-                return f"📝 Đã sửa file: {paths[:80]}", None
-            return "📝 Đã cập nhật file", None
-        if itype == "command_execution":
-            cmd = str(item.get("command") or "").strip()
-            code = item.get("exit_code")
-            if code is not None and code != 0:
-                return f"⚠️ Lệnh lỗi ({code}): {cmd[:60]}", None
-        if itype == "agent_message":
-            msg = str(item.get("text") or "").strip()
-            if msg:
-                return f"💬 {msg[:90]}", msg
-        if itype == "error":
-            err_msg = str(item.get("message") or "")
-            if "Model metadata" in err_msg or "Exceeded skills context budget" in err_msg:
-                return None, None
-            if err_msg:
-                return f"⚠️ {err_msg[:90]}", None
-
-    return None, None
 
 
 def run_shell_task(prompt: str, cwd: Path) -> tuple[str, str, str]:
@@ -143,6 +71,7 @@ def run_shell_task(prompt: str, cwd: Path) -> tuple[str, str, str]:
             encoding="utf-8",
             errors="replace",
             timeout=SHELL_TIMEOUT_SECONDS,
+            creationflags=CREATE_NO_WINDOW,
         )
         combined = "\n".join(
             part for part in (res.stdout.strip(), res.stderr.strip()) if part
@@ -201,155 +130,12 @@ def download_telegram_attachments(
     return saved_paths
 
 
-def run_agent_task(
-    prompt: str,
-    cwd: Path,
-    on_progress: Optional[Callable[[str], None]] = None,
-    attachment_paths: Optional[list[Path]] = None,
-    chat_id: Optional[int] = None,
-) -> tuple[str, str, str]:
-    codex_bin = find_codex_executable()
-    if not codex_bin:
-        return (
-            "failed",
-            "",
-            "Không tìm thấy codex CLI trên máy Windows. Hãy kiểm tra cài đặt `codex`.",
-        )
-
-    attach_section = ""
-    image_args: list[str] = []
-    if attachment_paths:
-        paths_str = "\n".join(f"- {p}" for p in attachment_paths)
-        attach_section = f"\n\nCác file người dùng gửi từ Telegram đã được tải sẵn về máy tại:\n{paths_str}"
-        for p in attachment_paths:
-            if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
-                image_args.extend(["-i", str(p)])
-
-    full_prompt = (
-        "Bạn là Antigravity Remote Worker đang thực thi yêu cầu từ Telegram cho chủ sở hữu.\n"
-        f"Thư mục gốc chứa các dự án: {cwd}\n"
-        "Hãy tự tìm đúng thư mục dự án liên quan trong workspace, thực hiện đúng yêu cầu, "
-        "chạy test/kiểm tra nếu phù hợp, và tóm tắt ngắn gọn kết quả bằng tiếng Việt.\n\n"
-        f"Yêu cầu:\n{prompt}{attach_section}"
-    )
-
-    with tempfile.NamedTemporaryFile(
-        mode="w+", suffix=".txt", delete=False, encoding="utf-8"
-    ) as tmp:
-        out_path = Path(tmp.name)
-
-    try:
-        codex_model = os.getenv("CODEX_MODEL", "gpt-6-luna").strip()
-        model_args = ["-m", codex_model] if codex_model else []
-        cmd = [
-            codex_bin,
-            "exec",
-            "--json",
-            *model_args,
-            "-C",
-            str(cwd),
-            "--skip-git-repo-check",
-            "--dangerously-bypass-approvals-and-sandbox",
-            *image_args,
-            "-o",
-            str(out_path),
-            full_prompt,
-        ]
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-
-        last_agent_msg = ""
-        last_error_msg = ""
-        last_sent_at = 0.0
-        start_at = time.time()
-        changed_files: list[Path] = []
-
-        if proc.stdout is not None:
-            for line in iter(proc.stdout.readline, ""):
-                if time.time() - start_at > AGENT_TIMEOUT_SECONDS:
-                    proc.kill()
-                    return "failed", "", f"Agent chạy quá thời gian ({AGENT_TIMEOUT_SECONDS}s)."
-
-                stripped_line = line.strip()
-                if stripped_line.startswith("{"):
-                    try:
-                        raw_evt = json.loads(stripped_line)
-                        if raw_evt.get("type") == "turn.failed":
-                            err_obj = raw_evt.get("error") or {}
-                            if isinstance(err_obj, dict) and err_obj.get("message"):
-                                last_error_msg = str(err_obj["message"])
-                        if (
-                            raw_evt.get("type") == "item.completed"
-                            and (raw_evt.get("item") or {}).get("type") == "file_change"
-                        ):
-                            for ch in (raw_evt["item"].get("changes") or []):
-                                fp = ch.get("path") if isinstance(ch, dict) else None
-                                if fp:
-                                    p = Path(fp)
-                                    if not p.is_absolute():
-                                        p = cwd / p
-                                    changed_files.append(p)
-                    except Exception:
-                        pass
-
-                prog, msg = parse_codex_json_event(line)
-                if msg:
-                    last_agent_msg = msg
-                if prog and on_progress:
-                    now = time.time()
-                    if now - last_sent_at >= 2.0 or prog.startswith(("🚀", "✅", "📝")):
-                        last_sent_at = now
-                        on_progress(prog)
-
-        returncode = proc.wait(timeout=30)
-
-        final_msg = ""
-        if out_path.exists():
-            final_msg = out_path.read_text(encoding="utf-8", errors="replace").strip()
-        if not final_msg:
-            final_msg = last_agent_msg
-
-        if returncode == 0:
-            if chat_id:
-                to_send: list[Path] = []
-                seen_p: set[str] = set()
-                for p in changed_files:
-                    k = str(p).lower()
-                    if k not in seen_p and p.exists() and p.is_file():
-                        seen_p.add(k)
-                        to_send.append(p)
-                for fp in to_send[:5]:
-                    try:
-                        send_document_to_telegram(
-                            chat_id, fp, caption=f"📎 File vừa tạo/sửa: {fp.name}"
-                        )
-                    except Exception:
-                        pass
-            return "done", final_msg or "(Hoàn tất)", ""
-        return "failed", final_msg or last_error_msg, f"Codex exit code: {returncode}"
-    except Exception as exc:
-        return "failed", "", str(exc)
-    finally:
-        try:
-            out_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-
-
 def execute_task(
     task: dict,
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> tuple[str, str, str]:
     cwd = resolve_workspace_path()
-    kind = task.get("kind", "agent")
+    kind = task.get("kind", "agy_send")
     prompt = task.get("prompt", "")
     attachments = task.get("attachments") or []
     logger.info("Bắt đầu task #%s [%s] tại %s", task["id"], kind, cwd)
@@ -376,7 +162,9 @@ def execute_task(
 
     if kind == "agy_send":
         try:
-            msg = send_prompt_to_antigravity(task["chat_id"], prompt)
+            msg = send_prompt_to_antigravity(
+                task["chat_id"], prompt, attachment_paths=saved_paths
+            )
             return "done", msg, ""
         except Exception as exc:
             return "failed", "", f"Lỗi gửi vào Antigravity: {exc}"
@@ -387,6 +175,23 @@ def execute_task(
             return "done", msg, ""
         except Exception as exc:
             return "failed", "", f"Lỗi tạo phiên mới Antigravity: {exc}"
+
+    if kind == "agy_follow":
+        conv_id = prompt.strip()
+        if conv_id == "__auto__":
+            set_follow_auto()
+            return "done", "📌 Đã chuyển sang tự theo dõi phiên chat mới nhất của Antigravity.", ""
+        set_active_conv_id(conv_id)
+        return (
+            "done",
+            f"📌 Đã GHIM theo dõi phiên chat `{conv_id[:8]}`.\n"
+            f"Chỉ câu trả lời của phiên này sẽ được đẩy về Telegram.",
+            "",
+        )
+
+    if kind == "agy_unfollow":
+        set_follow_auto()
+        return "done", "🔔 Đã bỏ ghim phiên chat — quay lại chế độ tự theo dõi phiên mới nhất.", ""
 
     if kind == "agy_sync":
         arg = prompt.strip().lower()
@@ -440,13 +245,15 @@ def execute_task(
         if on_progress:
             on_progress(f"🔧 Đang chạy lệnh: {prompt[:80]}")
         return run_shell_task(prompt, cwd)
-    return run_agent_task(
-        prompt,
-        cwd,
-        on_progress=on_progress,
-        attachment_paths=saved_paths,
-        chat_id=task.get("chat_id"),
-    )
+
+    # Mọi yêu cầu văn bản thông thường: bắn thẳng vào cửa sổ Antigravity IDE
+    try:
+        msg = send_prompt_to_antigravity(
+            task["chat_id"], prompt, attachment_paths=saved_paths
+        )
+        return "done", msg, ""
+    except Exception as exc:
+        return "failed", "", f"Lỗi gửi vào Antigravity: {exc}"
 
 
 def main() -> None:
