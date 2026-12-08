@@ -15,6 +15,10 @@ from config import DEFAULT_SCRATCH_ROOT, get_allowed_user_ids, get_bot_token
 ANTIGRAVITY_BRAIN_DIR = Path(
     r"C:\Users\Administrator\.gemini\antigravity\brain"
 )
+ANTIGRAVITY_EXE_PATHS = (
+    Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "antigravity" / "Antigravity.exe",
+    Path(r"C:\Users\Administrator\AppData\Local\Programs\antigravity\Antigravity.exe"),
+)
 SYNC_STATE_FILE = Path(__file__).resolve().parent / "agy_sync_state.json"
 ACTIVE_CONV_FILE = Path(__file__).resolve().parent / "agy_active_conv.json"
 
@@ -204,12 +208,38 @@ if (-not $proc) {
 """
 
 
+def _find_antigravity_exe() -> Optional[Path]:
+    for p in ANTIGRAVITY_EXE_PATHS:
+        if p.exists():
+            return p
+    return None
+
+
 def focus_antigravity_window() -> None:
-    """Đưa cửa sổ Antigravity lên trên cùng trước khi chụp/nhập (PowerShell chạy ẩn hoàn toàn)."""
+    """Đưa cửa sổ Antigravity lên trên cùng; nếu chưa mở thì tự khởi động Antigravity.exe."""
     code, _, err = _run_ps(_FOCUS_ANTIGRAVITY_PS, timeout=15)
-    if code != 0:
-        raise RuntimeError(err or "Không tìm thấy cửa sổ Antigravity đang mở.")
-    time.sleep(0.4)
+    if code == 0:
+        time.sleep(0.4)
+        return
+
+    exe = _find_antigravity_exe()
+    if exe is None:
+        raise RuntimeError(err or "Không tìm thấy cửa sổ hoặc file Antigravity.exe.")
+
+    subprocess.Popen(
+        [str(exe)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    for _ in range(18):
+        time.sleep(1.0)
+        c2, _, _ = _run_ps(_FOCUS_ANTIGRAVITY_PS, timeout=10)
+        if c2 == 0:
+            time.sleep(3.0)  # đợi UI/panel chat load xong sau khi mở app
+            return
+    raise RuntimeError("Đã mở Antigravity.exe nhưng chưa thấy cửa sổ hiện lên sau 18s.")
 
 
 def _find_agy_uia_window():

@@ -276,6 +276,16 @@ class TestWorkerRouting(unittest.TestCase):
         self.assertNotIn("{{", agy_bridge._FOCUS_ANTIGRAVITY_PS)
         self.assertNotIn("}}", agy_bridge._FOCUS_ANTIGRAVITY_PS)
 
+    def test_focus_auto_launches_antigravity_when_closed(self):
+        fake_exe = Path(r"C:\fake\Antigravity.exe")
+        with mock.patch.object(agy_bridge, "_run_ps", side_effect=[(2, "", "not open"), (0, "", "")]) as m_ps, \
+                mock.patch.object(agy_bridge, "_find_antigravity_exe", return_value=fake_exe), \
+                mock.patch.object(agy_bridge.subprocess, "Popen") as m_popen, \
+                mock.patch.object(agy_bridge.time, "sleep"):
+            agy_bridge.focus_antigravity_window()
+        m_popen.assert_called_once()
+        self.assertEqual(m_ps.call_count, 2)
+
     def test_screen_task_sends_photo(self):
         fake_shot = Path("fake.png")
         with mock.patch.object(worker, "capture_screen_to_file", return_value=fake_shot), \
