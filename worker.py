@@ -206,14 +206,16 @@ def execute_task(
 
     if kind == "agy_follow":
         conv_id = prompt.strip()
+        # Đã bấm theo dõi phiên nào thì luôn đảm bảo bật đồng bộ trả lời về Telegram
+        set_agy_sync_enabled(True)
         if conv_id == "__auto__":
             set_follow_auto()
-            return "done", "📌 Đã chuyển sang tự theo dõi phiên chat mới nhất của Antigravity.", ""
+            return "done", "📌 Đã chuyển sang tự theo dõi phiên chat mới nhất của Antigravity (đồng bộ: BẬT).", ""
         set_active_conv_id(conv_id)
         return (
             "done",
-            f"📌 Đã GHIM theo dõi phiên chat `{conv_id[:8]}`.\n"
-            f"Chỉ câu trả lời của phiên này sẽ được đẩy về Telegram.",
+            f"📌 Đã GHIM theo dõi phiên chat `{conv_id[:8]}` (đồng bộ: BẬT).\n"
+            f"Mọi câu trả lời mới trong phiên này sẽ tự động gửi về Telegram.",
             "",
         )
 

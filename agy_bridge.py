@@ -416,6 +416,37 @@ Start-Sleep -Milliseconds 400
         raise RuntimeError(err or f"Lỗi điều khiển cửa sổ Antigravity (exit {code})")
 
 
+def _click_agy_chat_box_fallback() -> None:
+    """Click vào vùng ô nhập chat Ask anything... theo tỷ lệ cửa sổ Antigravity."""
+    ps = r"""
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public struct RECT_CHAT { public int Left; public int Top; public int Right; public int Bottom; }
+public class WinChatClick {
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT_CHAT lpRect);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, IntPtr dwExtraInfo);
+}
+"@
+$proc = Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if ($proc) {
+    $r = New-Object RECT_CHAT
+    [WinChatClick]::GetWindowRect($proc.MainWindowHandle, [ref]$r) | Out-Null
+    $w = $r.Right - $r.Left
+    $h = $r.Bottom - $r.Top
+    $chatX = [int]($r.Left + $w * 0.38)
+    $chatY = [int]($r.Bottom - $h * 0.11)
+    [WinChatClick]::SetCursorPos($chatX, $chatY) | Out-Null
+    Start-Sleep -Milliseconds 120
+    [WinChatClick]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+    [WinChatClick]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 200
+}
+"""
+    _run_ps(ps, timeout=10)
+
+
 def send_prompt_to_antigravity(
     chat_id: int,
     prompt: str,
@@ -430,7 +461,8 @@ def send_prompt_to_antigravity(
             f"📎 File đính kèm từ Telegram đã được tải sẵn tại:\n{listed}"
         )
     focus_antigravity_window()
-    try_focus_agy_chat_input()
+    if not try_focus_agy_chat_input():
+        _click_agy_chat_box_fallback()
     focus_and_send_keys_to_antigravity(
         text_to_paste=full_text,
         press_enter=True,

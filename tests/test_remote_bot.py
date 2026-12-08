@@ -243,10 +243,12 @@ class TestWorkerRouting(unittest.TestCase):
         self.assertEqual(m.call_args.kwargs.get("attachment_paths"), [att_path])
 
     def test_agy_follow_pins_conversation(self):
-        with mock.patch.object(worker, "set_active_conv_id") as m:
+        with mock.patch.object(worker, "set_active_conv_id") as m, \
+                mock.patch.object(worker, "set_agy_sync_enabled") as ms:
             status, output, _ = worker.execute_task(self._task("agy_follow", "abcd1234-full-id"))
         self.assertEqual(status, "done")
         m.assert_called_once_with("abcd1234-full-id")
+        ms.assert_called_once_with(True)
 
     def test_agy_follow_auto_mode(self):
         with mock.patch.object(worker, "set_follow_auto") as m:
