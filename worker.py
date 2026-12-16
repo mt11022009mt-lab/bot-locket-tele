@@ -26,6 +26,21 @@ from agy_bridge import (
     set_follow_auto,
 )
 from onluyen_auto import check_onluyen_via_cdp, solve_onluyen_via_cdp
+from pc_control import (
+    adjust_volume,
+    capture_grid_screenshot,
+    click_target,
+    close_window_by_query,
+    focus_window_by_query,
+    get_pc_stats,
+    list_open_windows,
+    lock_pc,
+    open_app,
+    press_key_combo,
+    run_pc_macro,
+    scroll_screen,
+    type_text_on_pc,
+)
 from config import (
     BASE_DIR,
     DEFAULT_SCRATCH_ROOT,
@@ -282,6 +297,129 @@ def execute_task(
             on_progress(f"🔧 Đang chạy lệnh: {prompt[:80]}")
         return run_shell_task(prompt, cwd)
 
+    if kind == "pc_open":
+        try:
+            msg = open_app(prompt, chat_id=task["chat_id"])
+            return "done", msg, ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi mở ứng dụng: {exc}"
+
+    if kind == "pc_windows":
+        try:
+            wins = list_open_windows(limit=12)
+            return "done", json.dumps(wins, ensure_ascii=False), ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi đọc danh sách cửa sổ: {exc}"
+
+    if kind == "pc_focus":
+        try:
+            msg = focus_window_by_query(prompt, chat_id=task["chat_id"])
+            return "done", msg, ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi chuyển cửa sổ: {exc}"
+
+    if kind == "pc_close":
+        try:
+            msg = close_window_by_query(prompt)
+            return "done", msg, ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi đóng cửa sổ: {exc}"
+
+    if kind == "pc_grid":
+        try:
+            _, elements = capture_grid_screenshot(task["chat_id"])
+            return "done", json.dumps(elements, ensure_ascii=False), ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi chụp lưới điều khiển: {exc}"
+
+    if kind == "pc_click":
+        try:
+            msg = click_target(prompt, chat_id=task["chat_id"])
+            return "done", msg, ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi nhấp chuột: {exc}"
+
+    if kind == "pc_dblclick":
+        try:
+            msg = click_target(prompt, chat_id=task["chat_id"], double=True)
+            return "done", msg, ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi nhấp đúp chuột: {exc}"
+
+    if kind == "pc_rclick":
+        try:
+            msg = click_target(prompt, chat_id=task["chat_id"], button="right")
+            return "done", msg, ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi nhấp chuột phải: {exc}"
+
+    if kind == "pc_type":
+        try:
+            msg = type_text_on_pc(prompt, chat_id=task["chat_id"])
+            return "done", msg, ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi nhập văn bản: {exc}"
+
+    if kind == "pc_key":
+        try:
+            combo = press_key_combo(prompt)
+            time.sleep(0.5)
+            try:
+                shot = capture_screen_to_file()
+                try:
+                    send_photo_to_telegram(task["chat_id"], shot, caption=f"🎹 Đã bấm phím: {combo}")
+                finally:
+                    shot.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return "done", f"🎹 Đã bấm phím `{combo}`", ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi bấm phím: {exc}"
+
+    if kind == "pc_scroll":
+        try:
+            parts = prompt.strip().split()
+            direction = parts[0] if parts else "down"
+            amt = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 5
+            msg = scroll_screen(direction, amt)
+            time.sleep(0.4)
+            try:
+                shot = capture_screen_to_file()
+                try:
+                    send_photo_to_telegram(task["chat_id"], shot, caption=f"🖱️ {msg}")
+                finally:
+                    shot.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return "done", f"🖱️ {msg}", ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi cuộn chuột: {exc}"
+
+    if kind == "pc_macro":
+        try:
+            msg = run_pc_macro(prompt, chat_id=task["chat_id"])
+            return "done", msg, ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi chạy chuỗi tự động: {exc}"
+
+    if kind == "pc_lock":
+        try:
+            return "done", lock_pc(), ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi khóa màn hình: {exc}"
+
+    if kind == "pc_vol":
+        try:
+            return "done", adjust_volume(prompt), ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi chỉnh âm lượng: {exc}"
+
+    if kind == "pc_stats":
+        try:
+            return "done", get_pc_stats(), ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi đọc thông số máy: {exc}"
+
     # Mọi yêu cầu văn bản thông thường: bắn thẳng vào cửa sổ Antigravity IDE
     try:
         msg = send_prompt_to_antigravity(
@@ -339,15 +477,23 @@ def main() -> None:
 
                     status, output, error = execute_task(task, on_progress=send_progress)
                     logger.info("Task #%s kết thúc với status=%s", task["id"], status)
-                    client.post(
-                        f"{RENDER_URL}/api/worker/report",
-                        json={
-                            "task_id": task["id"],
-                            "status": status,
-                            "output": output[:12000],
-                            "error": error[:2000],
-                        },
-                    )
+                    report_payload = {
+                        "task_id": task["id"],
+                        "status": status,
+                        "output": output[:12000],
+                        "error": error[:2000],
+                    }
+                    for rep_try in range(3):
+                        try:
+                            r_rep = client.post(
+                                f"{RENDER_URL}/api/worker/report",
+                                json=report_payload,
+                            )
+                            if r_rep.status_code < 500:
+                                break
+                        except Exception as rep_exc:
+                            logger.warning("Gửi kết quả task #%s lần %s lỗi: %s", task["id"], rep_try + 1, rep_exc)
+                        time.sleep(2.0 * (rep_try + 1))
                     continue
             except KeyboardInterrupt:
                 logger.info("Worker dừng bởi người dùng.")

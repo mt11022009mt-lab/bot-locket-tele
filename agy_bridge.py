@@ -30,6 +30,11 @@ try:  # Pillow là tuỳ chọn: có thì chụp màn hình không cần mở b�
 except Exception:
     ImageGrab = None
 
+try:  # psutil để nhận diện đúng cửa sổ Antigravity theo PID (vì title đổi theo tên phiên chat)
+    import psutil
+except Exception:
+    psutil = None
+
 try:  # Windows UI Automation (chỉ có trên Windows Worker, Render Linux sẽ bỏ qua)
     import uiautomation as auto
 except Exception:
@@ -196,6 +201,13 @@ using System.Runtime.InteropServices;
 public class WinApiFocus {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 }
 "@
 $proc = Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
@@ -203,8 +215,35 @@ if (-not $proc) {
     Write-Error "Khong tim thay cua so Antigravity dang mo tren man hinh."
     exit 2
 }
-[WinApiFocus]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null
-[WinApiFocus]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
+$hwnd = $proc.MainWindowHandle
+if ([WinApiFocus]::IsIconic($hwnd)) {
+    [WinApiFocus]::ShowWindow($hwnd, 9) | Out-Null
+} else {
+    [WinApiFocus]::ShowWindow($hwnd, 5) | Out-Null
+}
+$fg = [WinApiFocus]::GetForegroundWindow()
+$fgPid = 0
+$targetPid = 0
+$fgTid = [WinApiFocus]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+$targetTid = [WinApiFocus]::GetWindowThreadProcessId($hwnd, [ref]$targetPid)
+$curTid = [WinApiFocus]::GetCurrentThreadId()
+if ($fgTid -ne 0 -and $fgTid -ne $curTid) {
+    [WinApiFocus]::AttachThreadInput($curTid, $fgTid, $true) | Out-Null
+}
+if ($targetTid -ne 0 -and $targetTid -ne $curTid) {
+    [WinApiFocus]::AttachThreadInput($curTid, $targetTid, $true) | Out-Null
+}
+# Alt-key nudge để vượt Foreground Lock của Windows khi gọi từ background worker
+[WinApiFocus]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+[WinApiFocus]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+[WinApiFocus]::BringWindowToTop($hwnd) | Out-Null
+[WinApiFocus]::SetForegroundWindow($hwnd) | Out-Null
+if ($targetTid -ne 0 -and $targetTid -ne $curTid) {
+    [WinApiFocus]::AttachThreadInput($curTid, $targetTid, $false) | Out-Null
+}
+if ($fgTid -ne 0 -and $fgTid -ne $curTid) {
+    [WinApiFocus]::AttachThreadInput($curTid, $fgTid, $false) | Out-Null
+}
 """
 
 
@@ -242,15 +281,36 @@ def focus_antigravity_window() -> None:
     raise RuntimeError("Đã mở Antigravity.exe nhưng chưa thấy cửa sổ hiện lên sau 18s.")
 
 
+def _get_antigravity_pids() -> set[int]:
+    if psutil is None:
+        return set()
+    pids: set[int] = set()
+    try:
+        for p in psutil.process_iter(["pid", "name"]):
+            if (p.info.get("name") or "").lower() == "antigravity.exe":
+                pids.add(int(p.info["pid"]))
+    except Exception:
+        pass
+    return pids
+
+
 def _find_agy_uia_window():
     if auto is None:
         return None
     try:
+        agy_pids = _get_antigravity_pids()
         root = auto.GetRootControl()
+        fallback_win = None
         for win in root.GetChildren():
+            if agy_pids and getattr(win, "ProcessId", 0) in agy_pids:
+                rect = getattr(win, "BoundingRectangle", None)
+                if rect and (rect.right - rect.left) > 200 and (rect.bottom - rect.top) > 200:
+                    return win
+                fallback_win = fallback_win or win
             name = (win.Name or "").lower()
             if "antigravity" in name:
-                return win
+                fallback_win = fallback_win or win
+        return fallback_win
     except Exception:
         pass
     return None
@@ -266,15 +326,17 @@ def try_click_agy_uia_control(keywords: tuple[str, ...]) -> bool:
         win.SetFocus()
         queue = [(win, 0)]
         visited = 0
-        while queue and visited < 600:
+        while queue and visited < 1200:
             ctrl, depth = queue.pop(0)
             visited += 1
             cname = (ctrl.Name or "").strip().lower()
             if cname and any(k in cname for k in lowered):
                 if ctrl.ControlTypeName in ("ButtonControl", "MenuItemControl", "TabItemControl"):
-                    ctrl.Click(simulateMove=False)
-                    return True
-            if depth < 8:
+                    rect = getattr(ctrl, "BoundingRectangle", None)
+                    if rect and (rect.right - rect.left) > 5 and (rect.bottom - rect.top) > 5:
+                        ctrl.Click(simulateMove=False)
+                        return True
+            if depth < 14:
                 for ch in ctrl.GetChildren():
                     queue.append((ch, depth + 1))
     except Exception:
@@ -287,21 +349,39 @@ def try_focus_agy_chat_input() -> bool:
     win = _find_agy_uia_window()
     if win is None or auto is None:
         return False
-    hints = ("ask", "chat", "message", "type", "prompt", "nhập")
+    hints = ("ask", "chat", "message", "type", "prompt", "nhập", "anything")
     try:
+        wrect = win.BoundingRectangle
+        w_mid_y = (wrect.top + wrect.bottom) / 2
+        best_edit = None
+        best_score = -1
         queue = [(win, 0)]
         visited = 0
-        while queue and visited < 600:
+        while queue and visited < 1500:
             ctrl, depth = queue.pop(0)
             visited += 1
             ctype = ctrl.ControlTypeName
-            cname = (ctrl.Name or "").strip().lower()
-            if ctype in ("EditControl", "DocumentControl") and any(h in cname for h in hints):
-                ctrl.Click(simulateMove=False)
-                return True
-            if depth < 8:
+            if ctype in ("EditControl", "DocumentControl"):
+                rect = getattr(ctrl, "BoundingRectangle", None)
+                if rect:
+                    cw = rect.right - rect.left
+                    ch_h = rect.bottom - rect.top
+                    if cw >= 120 and 18 <= ch_h <= 320:
+                        cname = (ctrl.Name or "").strip().lower()
+                        score = 0
+                        if any(h in cname for h in hints):
+                            score += 10
+                        if rect.top >= w_mid_y:
+                            score += 5
+                        if score > best_score:
+                            best_score = score
+                            best_edit = ctrl
+            if depth < 16:
                 for ch in ctrl.GetChildren():
                     queue.append((ch, depth + 1))
+        if best_edit is not None and best_score >= 5:
+            best_edit.Click(simulateMove=False)
+            return True
     except Exception:
         pass
     return False
@@ -416,35 +496,95 @@ Start-Sleep -Milliseconds 400
         raise RuntimeError(err or f"Lỗi điều khiển cửa sổ Antigravity (exit {code})")
 
 
-def _click_agy_chat_box_fallback() -> None:
-    """Click vào vùng ô nhập chat Ask anything... theo tỷ lệ cửa sổ Antigravity."""
-    ps = r"""
+def _click_agy_chat_box_fallback(attempt: int = 0) -> None:
+    """Click vào vùng ô nhập chat Ask anything... theo tỷ lệ cửa sổ Antigravity.
+
+    attempt=0: giữa-dưới cửa sổ (chuẩn cho cả full-screen lẫn nửa màn hình).
+    attempt=1: lệch phải nhẹ (khi sidebar trái mở rộng).
+    attempt=2: lệch trái nhẹ (khi có panel phải).
+    """
+    ratios = (
+        (0.50, 0.105),
+        (0.64, 0.095),
+        (0.36, 0.110),
+    )
+    rx, ry = ratios[attempt % len(ratios)]
+    ps = rf"""
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
-public struct RECT_CHAT { public int Left; public int Top; public int Right; public int Bottom; }
-public class WinChatClick {
+public struct RECT_CHAT {{ public int Left; public int Top; public int Right; public int Bottom; }}
+public class WinChatClick {{
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT_CHAT lpRect);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, IntPtr dwExtraInfo);
-}
+}}
 "@
-$proc = Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-if ($proc) {
+$proc = Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowHandle -ne 0 }} | Select-Object -First 1
+if ($proc) {{
     $r = New-Object RECT_CHAT
     [WinChatClick]::GetWindowRect($proc.MainWindowHandle, [ref]$r) | Out-Null
     $w = $r.Right - $r.Left
     $h = $r.Bottom - $r.Top
-    $chatX = [int]($r.Left + $w * 0.38)
-    $chatY = [int]($r.Bottom - $h * 0.11)
+    $chatX = [int]($r.Left + $w * {rx})
+    $offsetY = [Math]::Min(120, [int]($h * {ry}))
+    $chatY = [int]($r.Bottom - $offsetY)
     [WinChatClick]::SetCursorPos($chatX, $chatY) | Out-Null
     Start-Sleep -Milliseconds 120
     [WinChatClick]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
     [WinChatClick]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
-    Start-Sleep -Milliseconds 200
-}
+    Start-Sleep -Milliseconds 220
+}}
 """
     _run_ps(ps, timeout=10)
+
+
+def _snapshot_transcript_sizes() -> dict[Path, int]:
+    """Ghi nhận kích thước hiện tại của các transcript.jsonl mới nhất để verify USER_INPUT."""
+    if not ANTIGRAVITY_BRAIN_DIR.exists():
+        return {}
+    snap: dict[Path, int] = {}
+    try:
+        files = sorted(
+            ANTIGRAVITY_BRAIN_DIR.glob("*/.system_generated/logs/transcript.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:8]
+        for p in files:
+            try:
+                snap[p] = p.stat().st_size
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return snap
+
+
+def _verify_prompt_delivered(before_snap: dict[Path, int], timeout: float = 3.5) -> bool:
+    """Kiểm tra trong `timeout` giây xem Antigravity có thực sự ghi USER_INPUT mới không."""
+    if not ANTIGRAVITY_BRAIN_DIR.exists():
+        return True  # Môi trường không có brain dir (unit test) -> không chặn
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            files = sorted(
+                ANTIGRAVITY_BRAIN_DIR.glob("*/.system_generated/logs/transcript.jsonl"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:8]
+            for p in files:
+                prev_sz = before_snap.get(p, 0)
+                cur_sz = p.stat().st_size
+                if cur_sz > prev_sz:
+                    with open(p, "r", encoding="utf-8", errors="replace") as f:
+                        f.seek(prev_sz)
+                        added = f.read()
+                    if '"USER_INPUT"' in added:
+                        return True
+        except Exception:
+            pass
+        time.sleep(0.35)
+    return False
 
 
 def send_prompt_to_antigravity(
@@ -452,7 +592,10 @@ def send_prompt_to_antigravity(
     prompt: str,
     attachment_paths: Optional[list[Path]] = None,
 ) -> str:
-    """Bắn thẳng prompt (kèm đường dẫn file đính kèm nếu có) vào ô chat Antigravity IDE."""
+    """Bắn thẳng prompt (kèm đường dẫn file đính kèm nếu có) vào ô chat Antigravity IDE.
+
+    Có tự động xác minh qua transcript.jsonl và retry tối đa 3 lần nếu click/focus bị trượt.
+    """
     full_text = prompt
     if attachment_paths:
         listed = "\n".join(f"- {p}" for p in attachment_paths)
@@ -460,27 +603,50 @@ def send_prompt_to_antigravity(
             f"{prompt}\n\n"
             f"📎 File đính kèm từ Telegram đã được tải sẵn tại:\n{listed}"
         )
-    focus_antigravity_window()
-    if not try_focus_agy_chat_input():
-        _click_agy_chat_box_fallback()
-    focus_and_send_keys_to_antigravity(
-        text_to_paste=full_text,
-        press_enter=True,
+
+    delivered = False
+    for attempt in range(3):
+        before_snap = _snapshot_transcript_sizes()
+        focus_antigravity_window()
+        if attempt == 0 and try_focus_agy_chat_input():
+            pass
+        else:
+            _click_agy_chat_box_fallback(attempt=attempt)
+        shortcut = "^l" if attempt == 2 else None
+        focus_and_send_keys_to_antigravity(
+            text_to_paste=full_text,
+            shortcut_keys=shortcut,
+            press_enter=True,
+        )
+        if _verify_prompt_delivered(before_snap, timeout=3.2):
+            delivered = True
+            break
+        time.sleep(0.5)
+
+    time.sleep(1.2)
+    status_prefix = (
+        "✅ Đã gửi & XÁC NHẬN Antigravity đã nhận lệnh"
+        if delivered
+        else "⚠️ Đã thử gửi 3 lần nhưng chưa thấy Antigravity xác nhận nhận lệnh (xem ảnh bên dưới)"
     )
-    time.sleep(2.0)
     try:
         shot = capture_screen_to_file()
         try:
             send_photo_to_telegram(
                 chat_id,
                 shot,
-                caption=f"✅ Đã bắn thẳng vào cửa sổ Antigravity:\n{prompt[:200]}",
+                caption=f"{status_prefix}:\n{prompt[:200]}",
             )
         finally:
             shot.unlink(missing_ok=True)
     except Exception:
         pass
-    return f"Đã gửi thẳng vào cửa sổ Antigravity: {prompt[:200]}"
+    if not delivered:
+        raise RuntimeError(
+            "Đã thử focus & gửi 3 lần nhưng Antigravity chưa ghi nhận USER_INPUT. "
+            "Hãy xem ảnh chụp màn hình vừa gửi (có thể màn hình đang bị khóa hoặc có hộp thoại che)."
+        )
+    return f"Đã gửi & xác nhận Antigravity nhận lệnh: {prompt[:200]}"
 
 
 def create_new_antigravity_chat(chat_id: int) -> str:

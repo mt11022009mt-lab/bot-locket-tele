@@ -68,7 +68,10 @@ _main_loop: Optional[asyncio.AbstractEventLoop] = None
 _bot_app: Optional[Application] = None
 _agy_sessions_cache: dict[int, list[dict]] = {}
 _files_cache: dict[int, list[dict]] = {}
-_pending_input_mode: dict[int, str] = {}  # chat_id -> "agy" | "shell" | "getfile"
+_windows_cache: dict[int, list[dict]] = {}
+_grid_elements_cache: dict[int, list[dict]] = {}
+_pending_input_mode: dict[int, str] = {}  # chat_id -> "agy" | "shell" | "getfile" | "pc_*"
+_media_group_buffers: dict[str, dict] = {}  # media_group_id -> {chat_id, user_id, caption, attachments, task}
 
 LEGACY_BUTTON_TEXTS = {
     "❌ Hủy thao tác",
@@ -110,11 +113,106 @@ def split_message(text: str, max_len: int = 3800) -> list[str]:
 def get_main_keyboard() -> ReplyKeyboardMarkup:
     keyboard = [
         ["🤖 Antigravity", "📊 Trạng thái Live"],
+        ["🖥️ Điều khiển PC", "📸 Chụp màn hình"],
         ["📚 Bài tập Onluyen", "📊 Quota Antigravity"],
-        ["📥 Lấy File về Tele", "📸 Chụp màn hình"],
-        ["💻 Hệ thống"],
+        ["📥 Lấy File về Tele", "💻 Hệ thống"],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+
+def build_pc_control_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🚀 Mở App / Web", callback_data="pc:open_menu"),
+                InlineKeyboardButton("🎯 Lưới & Click", callback_data="pc:grid"),
+            ],
+            [
+                InlineKeyboardButton("🪟 Cửa sổ đang mở", callback_data="pc:windows"),
+                InlineKeyboardButton("🖱️ Click tên / ô...", callback_data="pc:click_ask"),
+            ],
+            [
+                InlineKeyboardButton("⌨️ Gõ chữ...", callback_data="pc:type_ask"),
+                InlineKeyboardButton("🎹 Bấm phím...", callback_data="pc:key_ask"),
+            ],
+            [
+                InlineKeyboardButton("⚡ Chuỗi tự động", callback_data="pc:macro_ask"),
+                InlineKeyboardButton("📊 CPU / RAM / Pin", callback_data="pc:stats"),
+            ],
+            [
+                InlineKeyboardButton("🔊 +", callback_data="pc:vol:up"),
+                InlineKeyboardButton("🔉 -", callback_data="pc:vol:down"),
+                InlineKeyboardButton("🔇 Mute", callback_data="pc:vol:mute"),
+                InlineKeyboardButton("🔒 Khóa máy", callback_data="pc:lock"),
+            ],
+        ]
+    )
+
+
+def build_quick_apps_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🌐 Chrome", callback_data="pc:open:chrome"),
+                InlineKeyboardButton("💬 Zalo", callback_data="pc:open:zalo"),
+                InlineKeyboardButton("🎬 CapCut", callback_data="pc:open:capcut"),
+            ],
+            [
+                InlineKeyboardButton("🤖 Antigravity", callback_data="pc:open:antigravity"),
+                InlineKeyboardButton("📁 Explorer", callback_data="pc:open:explorer"),
+                InlineKeyboardButton("📝 Notepad", callback_data="pc:open:notepad"),
+            ],
+            [
+                InlineKeyboardButton("▶️ YouTube", callback_data="pc:open:youtube"),
+                InlineKeyboardButton("⚙️ TaskMgr", callback_data="pc:open:taskmgr"),
+            ],
+            [
+                InlineKeyboardButton("⌨️ Nhập tên App / Link khác...", callback_data="pc:open_ask"),
+            ],
+            [
+                InlineKeyboardButton("⬅️ Quay lại Điều khiển PC", callback_data="pc:menu"),
+            ],
+        ]
+    )
+
+
+def build_windows_menu_markup(windows: list[dict]) -> InlineKeyboardMarkup:
+    buttons = []
+    for idx, w in enumerate(windows[:10]):
+        title = str(w.get("title") or "Cửa sổ")[:32]
+        buttons.append(
+            [
+                InlineKeyboardButton(f"🪟 {title}", callback_data=f"pc:wfocus:{idx}"),
+                InlineKeyboardButton("❎", callback_data=f"pc:wclose:{idx}"),
+            ]
+        )
+    buttons.append(
+        [
+            InlineKeyboardButton("🔄 Tải lại", callback_data="pc:windows"),
+            InlineKeyboardButton("⬅️ Điều khiển PC", callback_data="pc:menu"),
+        ]
+    )
+    return InlineKeyboardMarkup(buttons)
+
+
+def build_grid_elements_markup(elements: list[dict]) -> InlineKeyboardMarkup:
+    buttons = []
+    row = []
+    for idx, el in enumerate(elements[:10]):
+        label = f"🖱️ {str(el.get('name') or 'Nút')[:20]}"
+        row.append(InlineKeyboardButton(label, callback_data=f"pc:elclick:{idx}"))
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append(
+        [
+            InlineKeyboardButton("🖱️ Nhập ô lưới / tên nút...", callback_data="pc:click_ask"),
+            InlineKeyboardButton("🔄 Chụp lại lưới", callback_data="pc:grid"),
+        ]
+    )
+    return InlineKeyboardMarkup(buttons)
 
 
 def build_system_menu_markup() -> InlineKeyboardMarkup:
@@ -300,6 +398,56 @@ async def send_task_result(task: dict) -> None:
             logger.error("Lỗi gửi menu file: %s", exc)
         return
 
+    if kind == "pc_windows" and status == "done":
+        try:
+            wins = json.loads(task.get("output") or "[]")
+        except Exception:
+            wins = []
+        _windows_cache[chat_id] = wins
+        text = (
+            "🪟 CỬA SỔ ĐANG MỞ TRÊN MÁY WINDOWS\n"
+            "Bấm tên cửa sổ để chuyển sang, bấm ❎ để đóng:"
+            if wins
+            else "🪟 Không tìm thấy cửa sổ ứng dụng nào đang mở."
+        )
+        markup = build_windows_menu_markup(wins)
+        msg_id = task.get("progress_msg_id")
+        try:
+            if msg_id:
+                await _bot_app.bot.edit_message_text(
+                    chat_id=chat_id, message_id=msg_id, text=text, reply_markup=markup
+                )
+            else:
+                await _bot_app.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+        except Exception as exc:
+            logger.error("Lỗi gửi menu cửa sổ: %s", exc)
+        return
+
+    if kind == "pc_grid" and status == "done":
+        try:
+            elements = json.loads(task.get("output") or "[]")
+        except Exception:
+            elements = []
+        _grid_elements_cache[chat_id] = elements
+        text = (
+            "🎯 Đã chụp lưới A1..L8! Bấm nhanh nút bên dưới để máy tự click, "
+            "hoặc gõ `/click F4` / `/click <tên nút>`:"
+            if elements
+            else "🎯 Đã gửi ảnh lưới A1..L8! Gõ `/click F4` (ô lưới) hoặc `/click <tên nút>` để máy tự nhấp chuột:"
+        )
+        markup = build_grid_elements_markup(elements)
+        msg_id = task.get("progress_msg_id")
+        try:
+            if msg_id:
+                await _bot_app.bot.edit_message_text(
+                    chat_id=chat_id, message_id=msg_id, text=text, reply_markup=markup
+                )
+            else:
+                await _bot_app.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+        except Exception as exc:
+            logger.error("Lỗi gửi menu lưới click: %s", exc)
+        return
+
     header = f"{icon} Task #{tid} [{kind}] -> {status.upper()}{duration}\n"
     header += f"Yêu cầu: {task['prompt'][:160]}\n"
     header += "-" * 32 + "\n"
@@ -437,6 +585,19 @@ async def files_menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
     sent = await update.message.reply_text("⏳ Đang quét các file mới nhất trên máy Windows...")
     STORE.set_progress_msg_id(task["id"], sent.message_id)
+
+
+async def pc_menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    worker = STORE.get_worker_status()
+    w_state = "🟢 Online" if worker["online"] else "🔴 Offline"
+    await update.message.reply_text(
+        f"🖥️ ĐIỀU KHIỂN MÁY TÍNH WINDOWS\n"
+        f"• Windows Worker: {w_state}\n\n"
+        f"Mở app, tự nhấp chuột theo tên nút / lưới A1..L8, gõ chữ & chạy chuỗi tự động:",
+        reply_markup=build_pc_control_markup(),
+    )
 
 
 async def system_menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -733,6 +894,178 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         await query.answer("Đang chạy giải bài!")
         await query.edit_message_text(f"⚡ Đang mở bài chưa làm trên Onluyen và kích hoạt Onluyen AI (Task #{task['id']})...")
+    elif data == "pc:menu":
+        await query.answer()
+        worker = STORE.get_worker_status()
+        w_state = "🟢 Online" if worker["online"] else "🔴 Offline"
+        await query.edit_message_text(
+            f"🖥️ ĐIỀU KHIỂN MÁY TÍNH WINDOWS\n• Windows Worker: {w_state}\n\nChọn thao tác bên dưới:",
+            reply_markup=build_pc_control_markup(),
+        )
+    elif data == "pc:open_menu":
+        await query.answer()
+        await query.edit_message_text(
+            "🚀 CHỌN APP / WEB MUỐN MỞ NHANH (hoặc nhập tên bất kỳ):",
+            reply_markup=build_quick_apps_markup(),
+        )
+    elif data.startswith("pc:open:"):
+        app_name = data.split(":", 2)[2]
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="pc_open",
+            project="scratch",
+            prompt=app_name,
+        )
+        await query.answer(f"Đang mở {app_name}...")
+        await query.edit_message_text(f"🚀 Đang mở `{app_name}` trên máy Windows (Task #{task['id']})...")
+    elif data == "pc:open_ask":
+        _pending_input_mode[query.message.chat_id] = "pc_open"
+        await query.answer("Gõ tên app hoặc link!")
+        await query.edit_message_text(
+            "🚀 Sếp hãy gõ tên App muốn mở (vd: `chrome`, `zalo`, `capcut`, `youtube.com`, `chrome https://google.com`):",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Hủy nhập", callback_data="input:cancel")]]
+            ),
+        )
+    elif data == "pc:grid":
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="pc_grid",
+            project="scratch",
+            prompt="Chụp màn hình kèm lưới tọa độ A1..L8",
+        )
+        STORE.set_progress_msg_id(task["id"], query.message.message_id)
+        await query.answer("Đang chụp lưới...")
+        await query.edit_message_text("🎯 Đang chụp màn hình kèm lưới A1..L8 và quét nút bấm...")
+    elif data == "pc:windows":
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="pc_windows",
+            project="scratch",
+            prompt="Liệt kê các cửa sổ đang mở",
+        )
+        STORE.set_progress_msg_id(task["id"], query.message.message_id)
+        await query.answer("Đang quét cửa sổ...")
+        await query.edit_message_text("🪟 Đang quét các cửa sổ đang mở trên máy Windows...")
+    elif data.startswith("pc:wfocus:"):
+        idx_str = data.split(":", 2)[2]
+        wins = _windows_cache.get(query.message.chat_id, [])
+        if not idx_str.isdigit() or int(idx_str) >= len(wins):
+            await query.answer("Danh sách cũ, hãy tải lại!", show_alert=True)
+            return
+        w = wins[int(idx_str)]
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="pc_focus",
+            project="scratch",
+            prompt=str(w["hwnd"]),
+        )
+        await query.answer(f"Chuyển sang {w['title'][:25]}...")
+        await query.edit_message_text(f"🪟 Đang chuyển sang cửa sổ `{w['title']}` (Task #{task['id']})...")
+    elif data.startswith("pc:wclose:"):
+        idx_str = data.split(":", 2)[2]
+        wins = _windows_cache.get(query.message.chat_id, [])
+        if not idx_str.isdigit() or int(idx_str) >= len(wins):
+            await query.answer("Danh sách cũ, hãy tải lại!", show_alert=True)
+            return
+        w = wins[int(idx_str)]
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="pc_close",
+            project="scratch",
+            prompt=str(w["hwnd"]),
+        )
+        await query.answer(f"Đang đóng {w['title'][:25]}...")
+        await query.edit_message_text(f"❎ Đang gửi lệnh đóng cửa sổ `{w['title']}` (Task #{task['id']})...")
+    elif data.startswith("pc:elclick:"):
+        idx_str = data.split(":", 2)[2]
+        els = _grid_elements_cache.get(query.message.chat_id, [])
+        if not idx_str.isdigit() or int(idx_str) >= len(els):
+            await query.answer("Danh sách cũ, hãy bấm Chụp lại lưới!", show_alert=True)
+            return
+        el = els[int(idx_str)]
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="pc_click",
+            project="scratch",
+            prompt=f"{el['x']} {el['y']}",
+        )
+        await query.answer(f"Đang click {el['name'][:25]}...")
+        await query.edit_message_text(f"🖱️ Đang tự nhấp chuột vào `{el['name']}` ({el['x']}, {el['y']}) (Task #{task['id']})...")
+    elif data == "pc:click_ask":
+        _pending_input_mode[query.message.chat_id] = "pc_click"
+        await query.answer("Nhập vị trí cần click!")
+        await query.edit_message_text(
+            "🖱️ Sếp hãy gõ tên nút (vd: `Play`, `Gửi`, `Đăng nhập`) HOẶC ô lưới (vd: `F4`) HOẶC tọa độ (vd: `960 540`):",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Hủy nhập", callback_data="input:cancel")]]
+            ),
+        )
+    elif data == "pc:type_ask":
+        _pending_input_mode[query.message.chat_id] = "pc_type"
+        await query.answer("Gõ văn bản cần nhập!")
+        await query.edit_message_text(
+            "⌨️ Sếp hãy gõ chữ muốn máy tự nhập vào ô đang chọn (thêm `--enter` ở cuối nếu muốn tự nhấn Enter):",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Hủy nhập", callback_data="input:cancel")]]
+            ),
+        )
+    elif data == "pc:key_ask":
+        _pending_input_mode[query.message.chat_id] = "pc_key"
+        await query.answer("Gõ phím cần bấm!")
+        await query.edit_message_text(
+            "🎹 Sếp hãy gõ phím hoặc tổ hợp phím (vd: `enter`, `esc`, `space`, `ctrl+c`, `alt+f4`, `win+d`, `f5`):",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Hủy nhập", callback_data="input:cancel")]]
+            ),
+        )
+    elif data == "pc:macro_ask":
+        _pending_input_mode[query.message.chat_id] = "pc_macro"
+        await query.answer("Gõ chuỗi lệnh tự động!")
+        await query.edit_message_text(
+            "⚡ Gõ chuỗi thao tác phân tách bằng `->`:\n"
+            "Ví dụ:\n`open chrome -> wait 2 -> click Địa chỉ -> type youtube.com --enter`",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Hủy nhập", callback_data="input:cancel")]]
+            ),
+        )
+    elif data == "pc:stats":
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="pc_stats",
+            project="scratch",
+            prompt="Xem CPU / RAM / Pin máy Windows",
+        )
+        await query.answer("Đang đọc thông số...")
+        await query.edit_message_text(f"📊 Đang lấy thông số CPU/RAM/Pin (Task #{task['id']})...")
+    elif data == "pc:lock":
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="pc_lock",
+            project="scratch",
+            prompt="Khóa màn hình Windows",
+        )
+        await query.answer("Đang khóa máy...")
+        await query.edit_message_text(f"🔒 Đã gửi lệnh khóa màn hình (Task #{task['id']}).")
+    elif data.startswith("pc:vol:"):
+        act = data.split(":", 2)[2]
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="pc_vol",
+            project="scratch",
+            prompt=act,
+        )
+        await query.answer(f"Âm lượng: {act}")
+        await query.edit_message_text(f"🔊 Đã gửi lệnh âm lượng `{act}` (Task #{task['id']}).", reply_markup=build_pc_control_markup())
 
 
 async def enqueue_and_reply(
@@ -841,6 +1174,116 @@ async def getfile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await enqueue_and_reply(update, kind="getfile", prompt=path_str)
 
 
+async def open_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    arg = " ".join(context.args).strip() if context.args else ""
+    if not arg:
+        await update.message.reply_text(
+            "🚀 CHỌN APP / WEB MUỐN MỞ (hoặc gõ `/open <tên app>`):",
+            reply_markup=build_quick_apps_markup(),
+        )
+        return
+    await enqueue_and_reply(update, kind="pc_open", prompt=arg)
+
+
+async def click_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    arg = " ".join(context.args).strip() if context.args else ""
+    if not arg:
+        await update.message.reply_text("Cách dùng: `/click <tên nút | ô lưới F4 | x y>`")
+        return
+    await enqueue_and_reply(update, kind="pc_click", prompt=arg)
+
+
+async def dblclick_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    arg = " ".join(context.args).strip() if context.args else ""
+    if not arg:
+        await update.message.reply_text("Cách dùng: `/dblclick <tên nút | ô lưới F4 | x y>`")
+        return
+    await enqueue_and_reply(update, kind="pc_dblclick", prompt=arg)
+
+
+async def rclick_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    arg = " ".join(context.args).strip() if context.args else ""
+    if not arg:
+        await update.message.reply_text("Cách dùng: `/rclick <tên nút | ô lưới F4 | x y>`")
+        return
+    await enqueue_and_reply(update, kind="pc_rclick", prompt=arg)
+
+
+async def grid_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    task = STORE.enqueue(
+        chat_id=update.effective_chat.id,
+        user_id=update.effective_user.id,
+        kind="pc_grid",
+        project="scratch",
+        prompt="Chụp màn hình kèm lưới tọa độ A1..L8",
+    )
+    sent = await update.message.reply_text("🎯 Đang chụp màn hình kèm lưới A1..L8 và quét nút bấm...")
+    STORE.set_progress_msg_id(task["id"], sent.message_id)
+
+
+async def type_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    arg = " ".join(context.args).strip() if context.args else ""
+    if not arg:
+        await update.message.reply_text("Cách dùng: `/type <văn bản> [--enter]`")
+        return
+    await enqueue_and_reply(update, kind="pc_type", prompt=arg)
+
+
+async def key_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    arg = " ".join(context.args).strip() if context.args else ""
+    if not arg:
+        await update.message.reply_text("Cách dùng: `/key <enter | esc | ctrl+c | alt+f4 | win+d>`")
+        return
+    await enqueue_and_reply(update, kind="pc_key", prompt=arg)
+
+
+async def scroll_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    arg = " ".join(context.args).strip() if context.args else "down 5"
+    await enqueue_and_reply(update, kind="pc_scroll", prompt=arg)
+
+
+async def auto_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    arg = " ".join(context.args).strip() if context.args else ""
+    if not arg:
+        await update.message.reply_text(
+            "Cách dùng: `/auto open chrome -> wait 2 -> click Địa chỉ -> type youtube.com --enter`"
+        )
+        return
+    await enqueue_and_reply(update, kind="pc_macro", prompt=arg)
+
+
+async def windows_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    task = STORE.enqueue(
+        chat_id=update.effective_chat.id,
+        user_id=update.effective_user.id,
+        kind="pc_windows",
+        project="scratch",
+        prompt="Liệt kê các cửa sổ đang mở",
+    )
+    sent = await update.message.reply_text("🪟 Đang quét các cửa sổ đang mở trên máy Windows...")
+    STORE.set_progress_msg_id(task["id"], sent.message_id)
+
+
 async def cmd_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
@@ -935,6 +1378,9 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if mode == "getfile":
         await enqueue_and_reply(update, kind="getfile", prompt=text)
         return
+    if mode in ("pc_open", "pc_click", "pc_type", "pc_key", "pc_macro"):
+        await enqueue_and_reply(update, kind=mode, prompt=text)
+        return
     # Mặc định (kể cả chế độ nhập "agy"): bắn thẳng vào cửa sổ Antigravity IDE
     await enqueue_and_reply(update, kind="agy_send", prompt=text)
 
@@ -973,6 +1419,46 @@ def extract_attachment(message) -> Optional[dict[str, str]]:
     return None
 
 
+async def _flush_media_group(group_id: str) -> None:
+    await asyncio.sleep(1.5)
+    buf = _media_group_buffers.pop(group_id, None)
+    if not buf or not _bot_app:
+        return
+    chat_id = buf["chat_id"]
+    user_id = buf["user_id"]
+    caption = buf["caption"]
+    attachments = buf["attachments"]
+    if caption:
+        kind = "agy_send"
+        prompt = caption
+    else:
+        kind = "download"
+        prompt = f"Tải album {len(attachments)} file về máy"
+
+    task = STORE.enqueue(
+        chat_id=chat_id,
+        user_id=user_id,
+        kind=kind,
+        project="scratch",
+        prompt=prompt,
+        attachments=attachments,
+    )
+    worker = STORE.get_worker_status()
+    note = (
+        "⏳ Máy Windows đang Online — sẽ xử lý ngay!"
+        if worker["online"]
+        else "📥 Máy Windows đang Offline — đã xếp hàng!"
+    )
+    sent = await _bot_app.bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"📝 Đã gom album {len(attachments)} file vào Task #{task['id']} [{kind}]\n"
+            f"Yêu cầu: {prompt[:200]}\n{note}"
+        ),
+    )
+    STORE.set_progress_msg_id(task["id"], sent.message_id)
+
+
 async def file_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id):
         return await deny_unauthorized(update)
@@ -982,6 +1468,25 @@ async def file_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     caption = (update.message.caption or "").strip()
+    mg_id = update.message.media_group_id
+    if mg_id:
+        buf = _media_group_buffers.get(mg_id)
+        if buf is None:
+            buf = {
+                "chat_id": update.effective_chat.id,
+                "user_id": update.effective_user.id,
+                "caption": caption,
+                "attachments": [attachment],
+                "task": None,
+            }
+            _media_group_buffers[mg_id] = buf
+            buf["task"] = asyncio.create_task(_flush_media_group(mg_id))
+        else:
+            buf["attachments"].append(attachment)
+            if caption and not buf["caption"]:
+                buf["caption"] = caption
+        return
+
     if caption:
         # Ảnh/file kèm caption: tải về _tele_uploads rồi gửi đường dẫn + caption thẳng vào ô chat Antigravity
         await enqueue_and_reply(
@@ -1028,6 +1533,17 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("screen", screen_command))
     app.add_handler(CommandHandler("quota", quota_command))
     app.add_handler(CommandHandler("onluyen", onluyen_command))
+    app.add_handler(CommandHandler("pc", pc_menu_command))
+    app.add_handler(CommandHandler("open", open_command))
+    app.add_handler(CommandHandler("click", click_command))
+    app.add_handler(CommandHandler("dblclick", dblclick_command))
+    app.add_handler(CommandHandler("rclick", rclick_command))
+    app.add_handler(CommandHandler("grid", grid_command))
+    app.add_handler(CommandHandler("type", type_command))
+    app.add_handler(CommandHandler("key", key_command))
+    app.add_handler(CommandHandler("scroll", scroll_command))
+    app.add_handler(CommandHandler("auto", auto_command))
+    app.add_handler(CommandHandler("windows", windows_command))
     app.add_handler(CommandHandler("cmd", cmd_command))
     app.add_handler(CommandHandler("tasks", tasks_command))
     app.add_handler(CommandHandler("cancel", cancel_command))
@@ -1039,6 +1555,7 @@ def build_application() -> Application:
 
     app.add_handler(MessageHandler(filters.Regex("^🤖 Antigravity$"), anti_menu_command))
     app.add_handler(MessageHandler(filters.Regex("^📊 Trạng thái Live$"), status_command))
+    app.add_handler(MessageHandler(filters.Regex("^🖥️ Điều khiển PC$"), pc_menu_command))
     app.add_handler(MessageHandler(filters.Regex("^📚 Bài tập Onluyen$"), onluyen_command))
     app.add_handler(MessageHandler(filters.Regex("^📊 Quota Antigravity$"), quota_command))
     app.add_handler(MessageHandler(filters.Regex("^📥 Lấy File về Tele$"), files_menu_command))

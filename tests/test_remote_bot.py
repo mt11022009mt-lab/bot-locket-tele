@@ -482,5 +482,105 @@ class TestSecurityHardening(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestPcControlAndRetry(unittest.TestCase):
+    def test_parse_coordinate_target_grid_percent_pixel_and_name(self):
+        pc_control = _try_import("pc_control")
+        if pc_control is None:
+            self.skipTest("pc_control import lỗi")
+        # Ô lưới A1 (1920x1080 -> 12x8 => cell 160x135, center = 80, 67)
+        res_a1 = pc_control.parse_coordinate_target("a1", 1920, 1080)
+        self.assertIsNotNone(res_a1)
+        self.assertEqual((res_a1[0], res_a1[1]), (80, 67))
+        # Phần trăm
+        res_pct = pc_control.parse_coordinate_target("50% 50%", 1920, 1080)
+        self.assertEqual((res_pct[0], res_pct[1]), (960, 540))
+        # Pixel
+        res_px = pc_control.parse_coordinate_target("320, 480", 1920, 1080)
+        self.assertEqual((res_px[0], res_px[1]), (320, 480))
+        # Tên nút -> None (sẽ tìm qua UIA)
+        self.assertIsNone(pc_control.parse_coordinate_target("Đăng nhập", 1920, 1080))
+
+    def test_resolve_app_target_urls_and_aliases(self):
+        pc_control = _try_import("pc_control")
+        if pc_control is None:
+            self.skipTest("pc_control import lỗi")
+        tgt, args = pc_control.resolve_app_target("https://youtube.com")
+        self.assertEqual(tgt, "https://youtube.com")
+        self.assertEqual(args, [])
+
+        tgt2, _ = pc_control.resolve_app_target("youtube")
+        self.assertEqual(tgt2, "https://www.youtube.com")
+
+        tgt3, _ = pc_control.resolve_app_target("google.com")
+        self.assertEqual(tgt3, "https://google.com")
+
+    def test_send_prompt_retries_and_verifies_user_input(self):
+        if agy_bridge is None:
+            self.skipTest("agy_bridge import lỗi")
+        with mock.patch.object(agy_bridge, "focus_antigravity_window"), \
+                mock.patch.object(agy_bridge, "try_focus_agy_chat_input", return_value=False), \
+                mock.patch.object(agy_bridge, "_click_agy_chat_box_fallback") as m_click, \
+                mock.patch.object(agy_bridge, "focus_and_send_keys_to_antigravity") as m_send, \
+                mock.patch.object(agy_bridge, "_snapshot_transcript_sizes", return_value={}), \
+                mock.patch.object(agy_bridge, "_verify_prompt_delivered", side_effect=[False, True]), \
+                mock.patch.object(agy_bridge, "capture_screen_to_file", return_value=Path("fake.png")), \
+                mock.patch.object(agy_bridge, "send_photo_to_telegram"), \
+                mock.patch.object(Path, "unlink"), \
+                mock.patch.object(agy_bridge.time, "sleep"):
+            out = agy_bridge.send_prompt_to_antigravity(123, "Test retry")
+        self.assertIn("xác nhận", out.lower())
+        self.assertEqual(m_send.call_count, 2)
+        self.assertEqual(m_click.call_count, 2)
+
+    def test_send_prompt_raises_when_all_3_attempts_unverified(self):
+        if agy_bridge is None:
+            self.skipTest("agy_bridge import lỗi")
+        with mock.patch.object(agy_bridge, "focus_antigravity_window"), \
+                mock.patch.object(agy_bridge, "try_focus_agy_chat_input", return_value=False), \
+                mock.patch.object(agy_bridge, "_click_agy_chat_box_fallback"), \
+                mock.patch.object(agy_bridge, "focus_and_send_keys_to_antigravity"), \
+                mock.patch.object(agy_bridge, "_snapshot_transcript_sizes", return_value={}), \
+                mock.patch.object(agy_bridge, "_verify_prompt_delivered", return_value=False), \
+                mock.patch.object(agy_bridge, "capture_screen_to_file", return_value=Path("fake.png")), \
+                mock.patch.object(agy_bridge, "send_photo_to_telegram"), \
+                mock.patch.object(Path, "unlink"), \
+                mock.patch.object(agy_bridge.time, "sleep"):
+            with self.assertRaises(RuntimeError):
+                agy_bridge.send_prompt_to_antigravity(123, "Fail all")
+
+    def test_worker_routes_pc_control_tasks(self):
+        if worker is None:
+            self.skipTest("worker import lỗi")
+        base = {
+            "id": "p1",
+            "chat_id": 111,
+            "user_id": 222,
+            "project": "scratch",
+            "attachments": [],
+        }
+        with mock.patch.object(worker, "open_app", return_value="opened") as mo:
+            s, o, _ = worker.execute_task({**base, "kind": "pc_open", "prompt": "chrome"})
+            self.assertEqual((s, o), ("done", "opened"))
+            mo.assert_called_once_with("chrome", chat_id=111)
+
+        with mock.patch.object(worker, "click_target", return_value="clicked") as mc:
+            s, o, _ = worker.execute_task({**base, "kind": "pc_click", "prompt": "F4"})
+            self.assertEqual((s, o), ("done", "clicked"))
+            mc.assert_called_once_with("F4", chat_id=111)
+
+        with mock.patch.object(worker, "run_pc_macro", return_value="macro ok") as mm:
+            s, o, _ = worker.execute_task({**base, "kind": "pc_macro", "prompt": "open notepad -> wait 1"})
+            self.assertEqual((s, o), ("done", "macro ok"))
+            mm.assert_called_once()
+
+    def test_bot_main_keyboard_has_pc_control_button(self):
+        bot = _try_import("bot")
+        if bot is None:
+            self.skipTest("bot.py import lỗi")
+        kb = bot.get_main_keyboard().keyboard
+        flat = [btn.text if hasattr(btn, "text") else str(btn) for row in kb for btn in row]
+        self.assertIn("🖥️ Điều khiển PC", flat)
+
+
 if __name__ == "__main__":
     unittest.main()
