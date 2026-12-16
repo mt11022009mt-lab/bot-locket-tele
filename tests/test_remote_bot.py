@@ -580,6 +580,21 @@ class TestPcControlAndRetry(unittest.TestCase):
         kb = bot.get_main_keyboard().keyboard
         flat = [btn.text if hasattr(btn, "text") else str(btn) for row in kb for btn in row]
         self.assertIn("🖥️ Điều khiển PC", flat)
+        pc_markup = bot.build_pc_control_markup()
+        pc_texts = [btn.text for row in pc_markup.inline_keyboard for btn in row]
+        self.assertIn("🕹️ Chạm màn hình Live", pc_texts)
+
+    def test_live_remote_token_auth_and_worker_routing(self):
+        live_remote = _try_import("live_remote")
+        if live_remote is None or worker is None:
+            self.skipTest("live_remote hoặc worker import lỗi")
+        with mock.patch.object(worker.LIVE_MANAGER, "start", return_value={"url": "https://demo.trycloudflare.com/?t=abc", "expires_min": 30}):
+            s, o, _ = worker.execute_task({"id": "l1", "chat_id": 1, "user_id": 2, "kind": "pc_live_start", "prompt": "", "attachments": []})
+            self.assertEqual(s, "done")
+            self.assertIn("https://demo.trycloudflare.com/?t=abc", o)
+        with mock.patch.object(worker.LIVE_MANAGER, "stop", return_value="stopped"):
+            s2, o2, _ = worker.execute_task({"id": "l2", "chat_id": 1, "user_id": 2, "kind": "pc_live_stop", "prompt": "", "attachments": []})
+            self.assertEqual((s2, o2), ("done", "stopped"))
 
 
 if __name__ == "__main__":

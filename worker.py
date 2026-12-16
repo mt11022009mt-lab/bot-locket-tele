@@ -25,6 +25,7 @@ from agy_bridge import (
     set_agy_sync_enabled,
     set_follow_auto,
 )
+from live_remote import LIVE_MANAGER
 from onluyen_auto import check_onluyen_via_cdp, solve_onluyen_via_cdp
 from pc_control import (
     adjust_volume,
@@ -419,6 +420,19 @@ def execute_task(
             return "done", get_pc_stats(), ""
         except Exception as exc:
             return "failed", "", f"Lỗi đọc thông số máy: {exc}"
+
+    if kind == "pc_live_start":
+        try:
+            info = LIVE_MANAGER.start()
+            return "done", json.dumps(info, ensure_ascii=False), ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi mở phiên điều khiển Live: {exc}"
+
+    if kind == "pc_live_stop":
+        try:
+            return "done", LIVE_MANAGER.stop(), ""
+        except Exception as exc:
+            return "failed", "", f"Lỗi tắt phiên Live: {exc}"
 
     # Mọi yêu cầu văn bản thông thường: bắn thẳng vào cửa sổ Antigravity IDE
     try:

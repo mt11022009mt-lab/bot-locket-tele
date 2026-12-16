@@ -12,6 +12,7 @@ from telegram import (
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
     Update,
+    WebAppInfo,
 )
 from telegram.error import BadRequest
 from telegram.ext import (
@@ -123,6 +124,10 @@ def get_main_keyboard() -> ReplyKeyboardMarkup:
 def build_pc_control_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
+            [
+                InlineKeyboardButton("🕹️ Chạm màn hình Live", callback_data="pc:live_start"),
+                InlineKeyboardButton("⏹️ Tắt Live", callback_data="pc:live_stop"),
+            ],
             [
                 InlineKeyboardButton("🚀 Mở App / Web", callback_data="pc:open_menu"),
                 InlineKeyboardButton("🎯 Lưới & Click", callback_data="pc:grid"),
@@ -422,6 +427,40 @@ async def send_task_result(task: dict) -> None:
         except Exception as exc:
             logger.error("Lỗi gửi menu cửa sổ: %s", exc)
         return
+
+    if kind == "pc_live_start" and status == "done":
+        try:
+            info = json.loads(task.get("output") or "{}")
+            live_url = str(info.get("url") or "")
+            exp_min = info.get("expires_min", 30)
+        except Exception:
+            live_url = ""
+            exp_min = 30
+        if live_url.startswith("https://"):
+            markup = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("🕹️ MỞ MÀN HÌNH LIVE (Trong Tele)", web_app=WebAppInfo(url=live_url))],
+                    [InlineKeyboardButton("🌐 Mở bằng trình duyệt ngoài", url=live_url)],
+                    [InlineKeyboardButton("⏹️ Tắt phiên Live", callback_data="pc:live_stop")],
+                ]
+            )
+            text = (
+                "🕹️ MÀN HÌNH LIVE ĐÃ SẴN SÀNG!\n\n"
+                "• Bấm nút bên dưới để chạm tay trực tiếp điều khiển chuột & bàn phím máy tính.\n"
+                "• Có 2 chế độ: 👆 Chạm đâu Click đó & 🖱️ Trackpad rê chuột chính xác + Zoom.\n"
+                f"• Tự động tắt sau {exp_min} phút không thao tác (có khóa token riêng)."
+            )
+            msg_id = task.get("progress_msg_id")
+            try:
+                if msg_id:
+                    await _bot_app.bot.edit_message_text(
+                        chat_id=chat_id, message_id=msg_id, text=text, reply_markup=markup
+                    )
+                else:
+                    await _bot_app.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+            except Exception as exc:
+                logger.error("Lỗi gửi nút Live Remote: %s", exc)
+            return
 
     if kind == "pc_grid" and status == "done":
         try:
@@ -902,6 +941,27 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"🖥️ ĐIỀU KHIỂN MÁY TÍNH WINDOWS\n• Windows Worker: {w_state}\n\nChọn thao tác bên dưới:",
             reply_markup=build_pc_control_markup(),
         )
+    elif data == "pc:live_start":
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="pc_live_start",
+            project="scratch",
+            prompt="Khởi động màn hình Live điều khiển cảm ứng từ xa",
+        )
+        STORE.set_progress_msg_id(task["id"], query.message.message_id)
+        await query.answer("Đang mở luồng Live...")
+        await query.edit_message_text("🕹️ Đang bật Live Screen & tạo đường hầm HTTPS bảo mật (~5-10s)...")
+    elif data == "pc:live_stop":
+        task = STORE.enqueue(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            kind="pc_live_stop",
+            project="scratch",
+            prompt="Tắt phiên điều khiển màn hình Live",
+        )
+        await query.answer("Đang tắt Live...")
+        await query.edit_message_text(f"⏹️ Đang tắt phiên Live trên máy tính (Task #{task['id']})...")
     elif data == "pc:open_menu":
         await query.answer()
         await query.edit_message_text(
@@ -1172,6 +1232,30 @@ async def getfile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text("Cách dùng: /getfile <đường_dẫn_file_trên_máy>\nVí dụ: /getfile zalo-link-guard/bot.log")
         return
     await enqueue_and_reply(update, kind="getfile", prompt=path_str)
+
+
+async def live_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    worker = STORE.get_worker_status()
+    if not worker["online"]:
+        await update.message.reply_text("🔴 Máy Windows Worker đang Offline — chưa bật được Live.")
+        return
+    task = STORE.enqueue(
+        chat_id=update.effective_chat.id,
+        user_id=update.effective_user.id,
+        kind="pc_live_start",
+        project="scratch",
+        prompt="Khởi động màn hình Live điều khiển cảm ứng từ xa",
+    )
+    sent = await update.message.reply_text("🕹️ Đang bật Live Screen & tạo đường hầm HTTPS bảo mật (~5-10s)...")
+    STORE.set_progress_msg_id(task["id"], sent.message_id)
+
+
+async def stoplive_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        return await deny_unauthorized(update)
+    await enqueue_and_reply(update, kind="pc_live_stop", prompt="Tắt phiên điều khiển màn hình Live")
 
 
 async def open_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1534,6 +1618,8 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("quota", quota_command))
     app.add_handler(CommandHandler("onluyen", onluyen_command))
     app.add_handler(CommandHandler("pc", pc_menu_command))
+    app.add_handler(CommandHandler("live", live_command))
+    app.add_handler(CommandHandler("stoplive", stoplive_command))
     app.add_handler(CommandHandler("open", open_command))
     app.add_handler(CommandHandler("click", click_command))
     app.add_handler(CommandHandler("dblclick", dblclick_command))
